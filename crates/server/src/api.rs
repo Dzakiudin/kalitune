@@ -8,7 +8,7 @@ use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use kalitune_core::{AudioKind, Song};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -16,10 +16,17 @@ use serde_json::json;
 use tower::util::ServiceExt as _;
 use tower_http::services::ServeFile;
 
+use crate::events::{Event, Events};
 use crate::library::{LibError, Library, valid_id};
 use crate::pitch::{self, PitchError};
 
 const MAX_AUDIO_BYTES: usize = 50 * 1024 * 1024;
+
+#[derive(Clone)]
+struct AppState {
+    lib: Arc<Library>,
+    events: Events,
+}
 
 /// Router dengan port bawaan 8080 (untuk `/api/info`).
 pub fn app(lib: Arc<Library>) -> Router {
@@ -27,8 +34,15 @@ pub fn app(lib: Arc<Library>) -> Router {
 }
 
 pub fn app_with_port(lib: Arc<Library>, port: u16) -> Router {
+    app_with_events(lib, port, Events::new())
+}
+
+pub fn app_with_events(lib: Arc<Library>, port: u16, events: Events) -> Router {
+    let state = AppState { lib, events };
     Router::new()
         .route("/api/info", get(move || info(port)))
+        .route("/api/events", get(events_stream))
+        .route("/api/play", post(play_song))
         .route("/api/songs", get(list_songs).post(create_song))
         .route(
             "/api/songs/{id}",
@@ -43,7 +57,7 @@ pub fn app_with_port(lib: Arc<Library>, port: u16) -> Router {
         )
         .fallback(crate::assets::fallback)
         .layer(axum::middleware::from_fn(host_guard))
-        .with_state(lib)
+        .with_state(state)
 }
 
 /// Tolak `Host` yang bukan IP literal, `localhost`, atau nama komputer ini
@@ -178,8 +192,32 @@ fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> ApiResult<T> {
     })
 }
 
-async fn list_songs(State(lib): State<Arc<Library>>) -> ApiResult<Response> {
-    let songs = run(lib, |l| Ok(l.list())).await?;
+async fn events_stream(State(state): State<AppState>) -> impl IntoResponse {
+    state.events.sse()
+}
+
+#[derive(Deserialize)]
+struct PlayRequest {
+    id: String,
+}
+
+async fn play_song(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<StatusCode> {
+    require_json(&headers)?;
+    let req: PlayRequest = parse_json(&body)?;
+    check_id(&req.id)?;
+    let id = req.id;
+    let lookup_id = id.clone();
+    run(state.lib, move |l| l.get(&lookup_id)).await?;
+    state.events.send(Event::Open { id });
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_songs(State(state): State<AppState>) -> ApiResult<Response> {
+    let songs = run(state.lib, |l| Ok(l.list())).await?;
     Ok(Json(songs).into_response())
 }
 
@@ -192,27 +230,31 @@ struct NewSong {
 }
 
 async fn create_song(
-    State(lib): State<Arc<Library>>,
+    State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
     require_json(&headers)?;
     let new: NewSong = parse_json(&body)?;
-    let song = run(lib, move |l| {
+    let song = run(state.lib, move |l| {
         l.create_from_tab(&new.title, &new.tab, new.bpm, new.keys)
     })
     .await?;
+    state.events.send(Event::Changed {
+        id: song.id.clone(),
+        rev: song.rev,
+    });
     Ok((StatusCode::CREATED, Json(song)).into_response())
 }
 
-async fn get_song(State(lib): State<Arc<Library>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn get_song(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     check_id(&id)?;
-    let song = run(lib, move |l| l.get(&id)).await?;
+    let song = run(state.lib, move |l| l.get(&id)).await?;
     Ok(Json(song).into_response())
 }
 
 async fn put_song(
-    State(lib): State<Arc<Library>>,
+    State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
@@ -226,12 +268,12 @@ async fn put_song(
             "id di body harus sama dengan id di URL".into(),
         ));
     }
-    let prepared = run(Arc::clone(&lib), move |l| l.prepare_put(song)).await?;
+    let prepared = run(Arc::clone(&state.lib), move |l| l.prepare_put(song)).await?;
 
     let rendered = if prepared.renders.is_empty() {
         Vec::new()
     } else {
-        let ffmpeg = lib.ffmpeg().to_path_buf();
+        let ffmpeg = state.lib.ffmpeg().to_path_buf();
         let renders = prepared.renders;
         tokio::task::spawn_blocking(move || -> Result<Vec<(AudioKind, PathBuf)>, PitchError> {
             let mut done = Vec::with_capacity(renders.len());
@@ -258,19 +300,25 @@ async fn put_song(
 
     let expected_rev = prepared.expected_rev;
     let candidate = prepared.song;
-    let saved = run(lib, move |l| {
+    let saved = run(state.lib, move |l| {
         l.commit_put(candidate, expected_rev, &rendered)
     })
     .await?;
+    state.events.send(Event::Changed {
+        id: saved.id.clone(),
+        rev: saved.rev,
+    });
     Ok(Json(saved).into_response())
 }
 
 async fn delete_song(
-    State(lib): State<Arc<Library>>,
+    State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     check_id(&id)?;
-    run(lib, move |l| l.delete(&id)).await?;
+    let delete_id = id.clone();
+    run(state.lib, move |l| l.delete(&delete_id)).await?;
+    state.events.send(Event::Deleted { id });
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -286,7 +334,7 @@ fn ext_for(content_type: &str) -> Option<&'static str> {
 }
 
 async fn upload_audio(
-    State(lib): State<Arc<Library>>,
+    State(state): State<AppState>,
     Path((id, kind)): Path<(String, String)>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
@@ -313,28 +361,36 @@ async fn upload_audio(
                 "Content-Type harus audio/mpeg, audio/mp4, audio/wav, atau audio/ogg".into(),
             )
         })?;
-    let song = run(lib, move |l| l.save_audio(&id, kind, ext, &body)).await?;
+    let song = run(state.lib, move |l| l.save_audio(&id, kind, ext, &body)).await?;
+    state.events.send(Event::Changed {
+        id: song.id.clone(),
+        rev: song.rev,
+    });
     Ok(Json(song).into_response())
 }
 
 async fn delete_audio(
-    State(lib): State<Arc<Library>>,
+    State(state): State<AppState>,
     Path((id, kind)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     check_id(&id)?;
     let kind = parse_kind(&kind)?;
-    let song = run(lib, move |l| l.delete_audio(&id, kind)).await?;
+    let song = run(state.lib, move |l| l.delete_audio(&id, kind)).await?;
+    state.events.send(Event::Changed {
+        id: song.id.clone(),
+        rev: song.rev,
+    });
     Ok(Json(song).into_response())
 }
 
 async fn get_audio(
-    State(lib): State<Arc<Library>>,
+    State(state): State<AppState>,
     Path((id, kind)): Path<(String, String)>,
     req: Request<Body>,
 ) -> ApiResult<Response> {
     check_id(&id)?;
     let kind = parse_kind(&kind)?;
-    let path = run(lib, move |l| l.audio_path(&id, kind)).await?;
+    let path = run(state.lib, move |l| l.audio_path(&id, kind)).await?;
     match ServeFile::new(path).oneshot(req).await {
         Ok(res) => Ok(res.into_response()),
         Err(e) => match e {},

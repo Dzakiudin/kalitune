@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -727,4 +728,204 @@ async fn post_to_spa_route_is_405() {
     let (st, body) = send(&app, head).await;
     assert_eq!(st, StatusCode::OK);
     assert!(body.is_empty());
+}
+
+async fn next_sse_json(body: &mut Body) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut buf = String::new();
+    loop {
+        if let Some(idx) = buf.find("\n\n") {
+            let block = buf[..idx].to_string();
+            buf.drain(..idx + 2);
+            let data: Vec<&str> = block
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(str::trim_start)
+                .collect();
+            if !data.is_empty() {
+                return serde_json::from_str(&data.join("\n")).expect("SSE data harus JSON valid");
+            }
+            continue;
+        }
+        let frame = tokio::time::timeout_at(deadline, body.frame())
+            .await
+            .expect("timeout menunggu frame SSE")
+            .expect("stream SSE berakhir terlalu cepat")
+            .expect("error membaca frame SSE");
+        if let Ok(bytes) = frame.into_data() {
+            let chunk = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+            buf.push_str(&chunk);
+        }
+    }
+}
+
+#[tokio::test]
+async fn events_stream_receives_open() {
+    let (_d, app) = setup();
+    let res = app.clone().oneshot(get("/api/events")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let ct = res.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(ct.starts_with("text/event-stream"), "content-type: {ct}");
+    let mut body = res.into_body();
+
+    let (st, play_body) = send(
+        &app,
+        json_req("POST", "/api/play", &json!({"id": "twinkle"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(play_body.is_empty());
+
+    let ev = next_sse_json(&mut body).await;
+    assert_eq!(ev, json!({"type": "open", "id": "twinkle"}));
+}
+
+#[tokio::test]
+async fn play_unknown_id_404() {
+    let (_d, app) = setup();
+    let (st, body) = send(
+        &app,
+        json_req("POST", "/api/play", &json!({"id": "tidak-ada"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert!(v["error"].is_string());
+
+    // id tidak valid -> 400
+    let (st, _) = send(
+        &app,
+        json_req("POST", "/api/play", &json!({"id": "../etc"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // tanpa Content-Type: application/json -> 415
+    let req = Request::post("/api/play")
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from(json!({"id": "twinkle"}).to_string()))
+        .unwrap();
+    let (st, _) = send(&app, req).await;
+    assert_eq!(st, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[tokio::test]
+async fn put_emits_changed_with_rev() {
+    let (_d, app) = setup();
+    let res = app.clone().oneshot(get("/api/events")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut body = res.into_body();
+
+    let (st, song_bytes) = send(&app, get("/api/songs/twinkle")).await;
+    assert_eq!(st, StatusCode::OK);
+    let mut song: Song = serde_json::from_slice(&song_bytes).unwrap();
+    song.title = "Twinkle Baru".into();
+
+    let (st, saved_bytes) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/twinkle",
+            &serde_json::to_value(&song).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let saved: Song = serde_json::from_slice(&saved_bytes).unwrap();
+    assert_eq!(saved.rev, 1);
+
+    let ev = next_sse_json(&mut body).await;
+    assert_eq!(
+        ev,
+        json!({"type": "changed", "id": "twinkle", "rev": saved.rev})
+    );
+}
+
+#[tokio::test]
+async fn events_emitted_for_create_audio_and_delete() {
+    let (_d, app) = setup();
+    let res = app.clone().oneshot(get("/api/events")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut body = res.into_body();
+
+    // 1. POST /api/songs -> Changed
+    let new = json!({"title": "Lagu Uji", "tab": "1 2 3", "bpm": 90, "keys": 17});
+    let (st, created_bytes) = send(&app, json_req("POST", "/api/songs", &new)).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let created: Song = serde_json::from_slice(&created_bytes).unwrap();
+    let ev = next_sse_json(&mut body).await;
+    assert_eq!(
+        ev,
+        json!({"type": "changed", "id": created.id, "rev": created.rev})
+    );
+
+    // 2. POST audio upload -> Changed with bumped rev
+    let (st, uploaded_bytes) = send(
+        &app,
+        upload(
+            &format!("/api/songs/{}/audio/backing", created.id),
+            "audio/mpeg",
+            64,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let uploaded: Song = serde_json::from_slice(&uploaded_bytes).unwrap();
+    assert!(uploaded.rev > created.rev);
+    let ev = next_sse_json(&mut body).await;
+    assert_eq!(
+        ev,
+        json!({"type": "changed", "id": created.id, "rev": uploaded.rev})
+    );
+
+    // 3. DELETE audio -> Changed with bumped rev
+    let (st, del_audio_bytes) = send(
+        &app,
+        Request::delete(format!("/api/songs/{}/audio/backing", created.id))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let del_audio: Song = serde_json::from_slice(&del_audio_bytes).unwrap();
+    assert!(del_audio.rev > uploaded.rev);
+    let ev = next_sse_json(&mut body).await;
+    assert_eq!(
+        ev,
+        json!({"type": "changed", "id": created.id, "rev": del_audio.rev})
+    );
+
+    // 4. DELETE song -> Deleted
+    let (st, _) = send(
+        &app,
+        Request::delete(format!("/api/songs/{}", created.id))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let ev = next_sse_json(&mut body).await;
+    assert_eq!(ev, json!({"type": "deleted", "id": created.id}));
+}
+
+#[tokio::test]
+async fn events_and_play_enforced_by_host_guard() {
+    let (_d, app) = setup();
+    let req = Request::get("/api/events")
+        .header(header::HOST, "evil.example")
+        .body(Body::empty())
+        .unwrap();
+    let (st, _) = send(&app, req).await;
+    assert_eq!(st, StatusCode::MISDIRECTED_REQUEST);
+
+    let req = Request::post("/api/play")
+        .header(header::HOST, "evil.example")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"id": "twinkle"}).to_string()))
+        .unwrap();
+    let (st, _) = send(&app, req).await;
+    assert_eq!(st, StatusCode::MISDIRECTED_REQUEST);
 }
