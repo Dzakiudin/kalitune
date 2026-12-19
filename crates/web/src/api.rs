@@ -1,21 +1,44 @@
 //! Klien HTTP ke server kalitune (origin yang sama, path relatif `/api/...`).
 
 use gloo_net::http::Request;
-use kalitune_core::song::{Song, SongSummary};
-use serde::{Deserialize, de::DeserializeOwned};
+use kalitune_core::song::{AudioKind, Song, SongSummary};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::errors::{ApiError, parse_error_body};
+use crate::{
+    errors::{ApiError, parse_error_body},
+    studio::{ERR_AUDIO_TOO_LARGE, safe_file_size, validate_audio_file},
+};
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)] // dipakai tahap berikutnya
 pub struct Info {
     pub urls: Vec<String>,
     pub qr_svg: String,
 }
 
-async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, ApiError> {
+fn encode_id(id: &str) -> String {
+    String::from(js_sys::encode_uri_component(id))
+}
+
+fn kind_str(kind: AudioKind) -> &'static str {
+    match kind {
+        AudioKind::Original => "original",
+        AudioKind::Backing => "backing",
+    }
+}
+
+/// URL audio iringan untuk lagu dan jenis tertentu.
+pub fn audio_url(id: &str, kind: AudioKind) -> String {
+    format!("/api/songs/{}/audio/{}", encode_id(id), kind_str(kind))
+}
+
+async fn send_json<T: DeserializeOwned>(
+    method: &str,
+    url: &str,
+    req: Result<Request, gloo_net::Error>,
+) -> Result<T, ApiError> {
     let result = async {
-        let resp = Request::get(url)
+        let req = req.map_err(|e| ApiError::Network(e.to_string()))?;
+        let resp = req
             .send()
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
@@ -30,9 +53,38 @@ async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, ApiError> {
     }
     .await;
     if let Err(e) = &result {
-        leptos::logging::error!("GET {url}: {e}");
+        leptos::logging::error!("{method} {url}: {e}");
     }
     result
+}
+
+async fn send_empty(
+    method: &str,
+    url: &str,
+    req: Result<Request, gloo_net::Error>,
+) -> Result<(), ApiError> {
+    let result = async {
+        let req = req.map_err(|e| ApiError::Network(e.to_string()))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        if !resp.ok() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ApiError::Status(status, parse_error_body(&body)));
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = &result {
+        leptos::logging::error!("{method} {url}: {e}");
+    }
+    result
+}
+
+async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, ApiError> {
+    send_json("GET", url, Request::get(url).build()).await
 }
 
 pub async fn list_songs() -> Result<Vec<SongSummary>, ApiError> {
@@ -40,11 +92,76 @@ pub async fn list_songs() -> Result<Vec<SongSummary>, ApiError> {
 }
 
 pub async fn get_song(id: &str) -> Result<Song, ApiError> {
-    let id = String::from(js_sys::encode_uri_component(id));
-    get_json(&format!("/api/songs/{id}")).await
+    let url = format!("/api/songs/{}", encode_id(id));
+    get_json(&url).await
 }
 
-#[allow(dead_code)] // dipakai tahap berikutnya
 pub async fn info() -> Result<Info, ApiError> {
     get_json("/api/info").await
+}
+
+#[derive(Serialize)]
+struct CreateSongBody<'a> {
+    title: &'a str,
+    tab: &'a str,
+    bpm: f64,
+    keys: u8,
+}
+
+pub async fn create_song(title: &str, tab: &str, bpm: f64, keys: u8) -> Result<Song, ApiError> {
+    let url = "/api/songs";
+    let body = CreateSongBody {
+        title,
+        tab,
+        bpm,
+        keys,
+    };
+    send_json("POST", url, Request::post(url).json(&body)).await
+}
+
+pub async fn put_song(song: &Song) -> Result<Song, ApiError> {
+    let url = format!("/api/songs/{}", encode_id(&song.id));
+    send_json("PUT", &url, Request::put(&url).json(song)).await
+}
+
+pub async fn delete_song(id: &str) -> Result<(), ApiError> {
+    let url = format!("/api/songs/{}", encode_id(id));
+    send_empty("DELETE", &url, Request::delete(&url).build()).await
+}
+
+pub async fn upload_audio(
+    id: &str,
+    kind: AudioKind,
+    file: web_sys::File,
+) -> Result<Song, ApiError> {
+    let mime = match validate_audio_file(&file.name(), &file.type_(), safe_file_size(file.size())) {
+        Ok(m) => m,
+        Err(msg) => {
+            let status = if msg == ERR_AUDIO_TOO_LARGE { 413 } else { 415 };
+            return Err(ApiError::Status(status, msg.to_string()));
+        }
+    };
+    let url = audio_url(id, kind);
+    send_json(
+        "POST",
+        &url,
+        Request::post(&url).header("Content-Type", mime).body(file),
+    )
+    .await
+}
+
+#[allow(dead_code)] // dipakai editor (Task 7)
+pub async fn delete_audio(id: &str, kind: AudioKind) -> Result<Song, ApiError> {
+    let url = audio_url(id, kind);
+    send_json("DELETE", &url, Request::delete(&url).build()).await
+}
+
+#[derive(Serialize)]
+struct PlayBody<'a> {
+    id: &'a str,
+}
+
+pub async fn play_on_phone(id: &str) -> Result<(), ApiError> {
+    let url = "/api/play";
+    send_empty("POST", url, Request::post(url).json(&PlayBody { id })).await
 }

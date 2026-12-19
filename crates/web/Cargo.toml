@@ -22,6 +22,8 @@ web-sys = { version = "0.3", features = [
     "GainNode", "OscillatorNode", "OscillatorType",
     "HtmlMediaElement", "HtmlAudioElement", "HtmlVideoElement", "Location", "CssStyleDeclaration",
     "HtmlCollection", "Node",
+    "File", "FileList", "Blob", "DragEvent", "DataTransfer",
+    "HtmlInputElement", "HtmlTextAreaElement", "HtmlSelectElement", "SubmitEvent",
 ] }
 
 [dependencies]

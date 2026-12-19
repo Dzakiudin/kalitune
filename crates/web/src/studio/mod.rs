@@ -1,0 +1,1362 @@
+//! KaliTune Studio (desktop): daftar lagu, buat lagu baru, ganti nama, hapus, dan tempel audio.
+//! Logika murni (validasi, tebakan jenis audio, base64 QR, format teks) bebas dari `web-sys`
+//! sehingga bisa diuji langsung di host lewat `cargo test`.
+
+use kalitune_core::AudioKind;
+
+use crate::errors::ApiError;
+
+/// Lebar layar minimum Studio (desktop/laptop).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const STUDIO_MIN_WIDTH: f64 = 1024.0;
+
+/// Batas ukuran file audio yang diunggah (50 MB, sama dengan server).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const MAX_AUDIO_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Pesan galat saat ukuran file melebihi batas.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const ERR_AUDIO_TOO_LARGE: &str = "File terlalu besar (maks 50 MB)";
+
+/// Pesan saat form "Lagu baru" dibuat tanpa tab.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const MSG_EMPTY_TAB: &str = "Tab kosong: dibuat satu not awal, ganti di editor";
+
+/// Apakah lebar jendela cukup untuk menampilkan antarmuka Studio.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn is_desktop_width(width: f64) -> bool {
+    width.is_finite() && width >= STUDIO_MIN_WIDTH
+}
+
+/// Hasil validasi form "Lagu baru" sebelum dikirim ke server.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub struct PreparedNewSong {
+    pub title: String,
+    pub bpm: f64,
+    pub keys: u8,
+    pub tab: String,
+    pub used_default_tab: bool,
+}
+
+/// Validasi input form "Lagu baru". Jika tab kosong, diisi `"1"` (satu not C4 di ketukan 0).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn prepare_new_song(
+    title: &str,
+    bpm_str: &str,
+    keys: u8,
+    tab: &str,
+) -> Result<PreparedNewSong, &'static str> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("Judul wajib diisi.");
+    }
+    let bpm: f64 = bpm_str
+        .trim()
+        .parse()
+        .map_err(|_| "Tempo harus berupa angka antara 20 dan 300 BPM.")?;
+    if !bpm.is_finite() || !(20.0..=300.0).contains(&bpm) {
+        return Err("Tempo harus antara 20 dan 300 BPM.");
+    }
+    if keys != 10 && keys != 17 {
+        return Err("Jumlah bilah harus 10 atau 17.");
+    }
+    let trimmed_tab = tab.trim();
+    let (tab, used_default_tab) = if trimmed_tab.is_empty() {
+        ("1".to_string(), true)
+    } else {
+        (trimmed_tab.to_string(), false)
+    };
+    Ok(PreparedNewSong {
+        title: title.to_string(),
+        bpm,
+        keys,
+        tab,
+        used_default_tab,
+    })
+}
+
+/// Tentukan `Content-Type` yang diterima server dari ekstensi nama file atau MIME browser.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn audio_mime_for(filename: &str, reported_mime: &str) -> Option<&'static str> {
+    if let Some((_, ext)) = filename.trim().rsplit_once('.') {
+        match ext.to_ascii_lowercase().as_str() {
+            "mp3" => return Some("audio/mpeg"),
+            "m4a" => return Some("audio/mp4"),
+            "wav" => return Some("audio/wav"),
+            "ogg" => return Some("audio/ogg"),
+            _ => {}
+        }
+    }
+    let mime = reported_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
+        "audio/mpeg" | "audio/mp3" => Some("audio/mpeg"),
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => Some("audio/mp4"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("audio/wav"),
+        "audio/ogg" => Some("audio/ogg"),
+        _ => None,
+    }
+}
+
+/// Konversi aman `Blob::size() -> f64` ke byte `u64` untuk validasi.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn safe_file_size(size: f64) -> u64 {
+    if !size.is_finite() || size > MAX_AUDIO_BYTES as f64 {
+        MAX_AUDIO_BYTES + 1
+    } else if size <= 0.0 {
+        0
+    } else {
+        size.ceil() as u64
+    }
+}
+
+/// Validasi ukuran dan format file audio sebelum diunggah.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn validate_audio_file(
+    filename: &str,
+    reported_mime: &str,
+    size_bytes: u64,
+) -> Result<&'static str, &'static str> {
+    if size_bytes > MAX_AUDIO_BYTES {
+        return Err(ERR_AUDIO_TOO_LARGE);
+    }
+    if size_bytes == 0 {
+        return Err("File audio kosong.");
+    }
+    audio_mime_for(filename, reported_mime)
+        .ok_or("Format audio tidak didukung. Gunakan .mp3, .m4a, .ogg, atau .wav.")
+}
+
+/// Tebak jenis iringan (`Asli` atau `Tanpa vokal`) dari nama file.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn guess_audio_kind(filename: &str) -> AudioKind {
+    let stem = filename
+        .trim()
+        .rsplit_once('.')
+        .map_or(filename.trim(), |(s, _)| s)
+        .to_ascii_lowercase();
+    let tokens: Vec<&str> = stem
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let single_hit = tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "backing"
+                | "instrumental"
+                | "inst"
+                | "karaoke"
+                | "novocal"
+                | "novocals"
+                | "accompaniment"
+                | "playback"
+                | "minusone"
+        )
+    });
+    let pair_hit = tokens.windows(2).any(|w| {
+        matches!(
+            (w[0], w[1]),
+            ("no", "vocal" | "vocals")
+                | ("tanpa", "vokal")
+                | ("minus", "one")
+                | ("off", "vocal" | "vocals")
+        )
+    });
+    if single_hit || pair_hit {
+        AudioKind::Backing
+    } else {
+        AudioKind::Original
+    }
+}
+
+/// Label antarmuka berbahasa Indonesia untuk `AudioKind`.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn audio_kind_label(kind: AudioKind) -> &'static str {
+    match kind {
+        AudioKind::Original => "Asli",
+        AudioKind::Backing => "Tanpa vokal",
+    }
+}
+
+/// Teks konfirmasi hapus lagu.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn delete_confirm_text(title: &str) -> String {
+    format!("Hapus lagu \"{title}\"? Ini tidak bisa dibatalkan.")
+}
+
+/// Format tempo BPM (tanpa desimal bila bilangan bulat).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn format_bpm(bpm: f64) -> String {
+    if !bpm.is_finite() {
+        return "—".to_string();
+    }
+    let rounded = bpm.round();
+    if (bpm - rounded).abs() < 1e-6 {
+        format!("{}", rounded as i64)
+    } else {
+        format!("{bpm:.1}")
+    }
+}
+
+/// Format ukuran file untuk ditampilkan di dialog unggah.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < MB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB)
+    }
+}
+
+/// Encode byte ke base64 standar (RFC 4648) tanpa bergantung pada `window.btoa`.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Ubah string SVG menjadi URI `data:image/svg+xml;base64,...` untuk `<img src=...>`.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn svg_data_uri(svg: &str) -> String {
+    format!(
+        "data:image/svg+xml;base64,{}",
+        base64_encode(svg.as_bytes())
+    )
+}
+
+/// Pesan galat ramah pengguna di Studio; menampilkan pesan `{"error"}` dari server bila ada.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn studio_error_message(e: &ApiError) -> String {
+    match e {
+        ApiError::Network(_) => {
+            "Tidak bisa terhubung ke server KaliTune. Pastikan kalitune sedang berjalan."
+                .to_string()
+        }
+        ApiError::Status(_, m) if !m.is_empty() => m.clone(),
+        ApiError::Status(404, _) => "Lagu tidak ditemukan.".to_string(),
+        ApiError::Status(code, _) => format!("Server mengirim galat (HTTP {code})."),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod ui {
+    use kalitune_core::{AudioKind, Song};
+    use leptos::{prelude::*, task::spawn_local};
+    use leptos_router::{
+        components::A,
+        hooks::{use_navigate, use_params_map, use_query_map},
+    };
+    use wasm_bindgen::{JsCast, closure::Closure};
+    use web_sys::{DragEvent, Event, EventTarget, File, HtmlInputElement, Node, SubmitEvent};
+
+    use super::{
+        MSG_EMPTY_TAB, audio_kind_label, delete_confirm_text, format_bpm, format_file_size,
+        guess_audio_kind, is_desktop_width, prepare_new_song, safe_file_size, studio_error_message,
+        svg_data_uri, validate_audio_file,
+    };
+    use crate::{api, fmt::bilah_label};
+
+    struct WindowListener {
+        target: EventTarget,
+        name: &'static str,
+        cb: Closure<dyn FnMut(Event)>,
+    }
+
+    impl WindowListener {
+        fn add(
+            target: EventTarget,
+            name: &'static str,
+            f: impl FnMut(Event) + 'static,
+        ) -> WindowListener {
+            let cb = Closure::<dyn FnMut(Event)>::new(f);
+            if let Err(e) =
+                target.add_event_listener_with_callback(name, cb.as_ref().unchecked_ref())
+            {
+                leptos::logging::error!("gagal pasang listener {name}: {e:?}");
+            }
+            WindowListener { target, name, cb }
+        }
+    }
+
+    impl Drop for WindowListener {
+        fn drop(&mut self) {
+            let _ = self
+                .target
+                .remove_event_listener_with_callback(self.name, self.cb.as_ref().unchecked_ref());
+        }
+    }
+
+    fn current_window_width() -> Option<f64> {
+        let win = web_sys::window()?;
+        match win.inner_width() {
+            Ok(v) => v.as_f64(),
+            Err(e) => {
+                leptos::logging::error!("gagal membaca lebar jendela: {e:?}");
+                None
+            }
+        }
+    }
+
+    /// Pantau apakah lebar jendela saat ini >= 1024 px.
+    fn use_is_desktop() -> RwSignal<bool> {
+        let initial = current_window_width().is_none_or(is_desktop_width);
+        let desktop = RwSignal::new(initial);
+        if let Some(win) = web_sys::window() {
+            let target: EventTarget = win.into();
+            let listener = WindowListener::add(target, "resize", move |_| {
+                if let Some(w) = current_window_width() {
+                    desktop.set(is_desktop_width(w));
+                }
+            });
+            let _keep = StoredValue::new_local(listener);
+        }
+        desktop
+    }
+
+    fn browser_origin() -> String {
+        web_sys::window()
+            .and_then(|w| w.location().origin().ok())
+            .unwrap_or_default()
+    }
+
+    #[component]
+    fn NarrowScreenNotice() -> impl IntoView {
+        view! {
+            <header class="bar st-bar">
+                <h1>"KaliTune Studio"</h1>
+            </header>
+            <main class="wrap state">
+                <p>"Studio hanya tersedia di layar laptop (lebar minimal 1024 px)."</p>
+                <A href="/" attr:class="btn">"Buka Latihan (HP)"</A>
+            </main>
+        }
+    }
+
+    #[derive(Clone)]
+    struct Banner {
+        is_error: bool,
+        text: String,
+    }
+
+    #[derive(Clone)]
+    struct DeleteTarget {
+        id: String,
+        title: String,
+    }
+
+    #[derive(Clone)]
+    struct PendingUpload {
+        song_id: String,
+        song_title: String,
+        file: File,
+        suggested: AudioKind,
+    }
+
+    /// Halaman utama `/studio`: QR & alamat HP, daftar lagu, form lagu baru, dan tempel audio.
+    #[component]
+    pub fn StudioHome() -> impl IntoView {
+        let is_desktop = use_is_desktop();
+
+        view! {
+            <Show
+                when=move || is_desktop.get()
+                fallback=|| view! { <NarrowScreenNotice/> }
+            >
+                <StudioHomeBody/>
+            </Show>
+        }
+    }
+
+    #[component]
+    fn StudioHomeBody() -> impl IntoView {
+        let navigate = use_navigate();
+        let songs_tick = RwSignal::new(0u32);
+        let songs = LocalResource::new(move || {
+            songs_tick.get();
+            api::list_songs()
+        });
+        let info = LocalResource::new(api::info);
+
+        // Banner status global (berhasil / galat)
+        let banner = RwSignal::new(Option::<Banner>::None);
+
+        // Form "Lagu baru"
+        let new_title = RwSignal::new(String::new());
+        let new_bpm = RwSignal::new("100".to_string());
+        let new_keys = RwSignal::new(17u8);
+        let new_tab = RwSignal::new(String::new());
+        let creating = RwSignal::new(false);
+        let create_err = RwSignal::new(Option::<String>::None);
+
+        // Dialog konfirmasi hapus
+        let delete_target = RwSignal::new(Option::<DeleteTarget>::None);
+        let deleting = RwSignal::new(false);
+        let delete_err = RwSignal::new(Option::<String>::None);
+
+        // Dialog ganti nama
+        let rename_song = RwSignal::new(Option::<Song>::None);
+        let rename_title = RwSignal::new(String::new());
+        let rename_artist = RwSignal::new(String::new());
+        let rename_loading = RwSignal::new(false);
+        let rename_saving = RwSignal::new(false);
+        let rename_err = RwSignal::new(Option::<String>::None);
+
+        // Drag-and-drop & dialog tempel audio
+        let drag_over = RwSignal::new(Option::<String>::None);
+        let pending_upload = RwSignal::new_local(Option::<PendingUpload>::None);
+        let uploading = RwSignal::new(false);
+        let upload_err = RwSignal::new(Option::<String>::None);
+
+        let queue_audio_file = move |song_id: String, song_title: String, file: File| {
+            let name = file.name();
+            let mime = file.type_();
+            let size = safe_file_size(file.size());
+            match validate_audio_file(&name, &mime, size) {
+                Ok(_) => {
+                    let suggested = guess_audio_kind(&name);
+                    upload_err.set(None);
+                    banner.set(None);
+                    pending_upload.set(Some(PendingUpload {
+                        song_id,
+                        song_title,
+                        file,
+                        suggested,
+                    }));
+                }
+                Err(msg) => {
+                    banner.set(Some(Banner {
+                        is_error: true,
+                        text: msg.to_string(),
+                    }));
+                }
+            }
+        };
+
+        let on_create_submit = move |ev: SubmitEvent| {
+            ev.prevent_default();
+            if creating.get_untracked() {
+                return;
+            }
+            let prep = match prepare_new_song(
+                &new_title.get_untracked(),
+                &new_bpm.get_untracked(),
+                new_keys.get_untracked(),
+                &new_tab.get_untracked(),
+            ) {
+                Ok(p) => p,
+                Err(msg) => {
+                    create_err.set(Some(msg.to_string()));
+                    return;
+                }
+            };
+            create_err.set(None);
+            creating.set(true);
+            let nav = navigate.clone();
+            spawn_local(async move {
+                match api::create_song(&prep.title, &prep.tab, prep.bpm, prep.keys).await {
+                    Ok(song) => {
+                        creating.set(false);
+                        let dest = if prep.used_default_tab {
+                            format!("/studio/{}?kosong=1", song.id)
+                        } else {
+                            format!("/studio/{}", song.id)
+                        };
+                        nav(&dest, Default::default());
+                    }
+                    Err(e) => {
+                        creating.set(false);
+                        create_err.set(Some(studio_error_message(&e)));
+                    }
+                }
+            });
+        };
+
+        let on_confirm_delete = move |_| {
+            if deleting.get_untracked() {
+                return;
+            }
+            let Some(target) = delete_target.get_untracked() else {
+                return;
+            };
+            deleting.set(true);
+            delete_err.set(None);
+            spawn_local(async move {
+                match api::delete_song(&target.id).await {
+                    Ok(()) => {
+                        deleting.set(false);
+                        delete_target.set(None);
+                        banner.set(Some(Banner {
+                            is_error: false,
+                            text: format!("Lagu \"{}\" dihapus.", target.title),
+                        }));
+                        songs_tick.update(|n| *n += 1);
+                    }
+                    Err(e) => {
+                        deleting.set(false);
+                        delete_err.set(Some(studio_error_message(&e)));
+                    }
+                }
+            });
+        };
+
+        let on_start_rename = move |id: String| {
+            if rename_loading.get_untracked() {
+                return;
+            }
+            rename_loading.set(true);
+            rename_err.set(None);
+            banner.set(None);
+            spawn_local(async move {
+                match api::get_song(&id).await {
+                    Ok(song) => {
+                        rename_title.set(song.title.clone());
+                        rename_artist.set(song.artist.clone());
+                        rename_loading.set(false);
+                        rename_song.set(Some(song));
+                    }
+                    Err(e) => {
+                        rename_loading.set(false);
+                        banner.set(Some(Banner {
+                            is_error: true,
+                            text: studio_error_message(&e),
+                        }));
+                    }
+                }
+            });
+        };
+
+        let on_rename_submit = move |ev: SubmitEvent| {
+            ev.prevent_default();
+            if rename_saving.get_untracked() {
+                return;
+            }
+            let Some(mut song) = rename_song.get_untracked() else {
+                return;
+            };
+            let trimmed_title = rename_title.get_untracked().trim().to_string();
+            if trimmed_title.is_empty() {
+                rename_err.set(Some("Judul wajib diisi.".to_string()));
+                return;
+            }
+            song.title = trimmed_title;
+            song.artist = rename_artist.get_untracked().trim().to_string();
+            rename_saving.set(true);
+            rename_err.set(None);
+            spawn_local(async move {
+                match api::put_song(&song).await {
+                    Ok(saved) => {
+                        rename_saving.set(false);
+                        rename_song.set(None);
+                        banner.set(Some(Banner {
+                            is_error: false,
+                            text: format!("Lagu \"{}\" diperbarui.", saved.title),
+                        }));
+                        songs_tick.update(|n| *n += 1);
+                    }
+                    Err(e) => {
+                        rename_saving.set(false);
+                        rename_err.set(Some(studio_error_message(&e)));
+                    }
+                }
+            });
+        };
+
+        let start_upload = move |kind: AudioKind| {
+            if uploading.get_untracked() {
+                return;
+            }
+            let Some(pending) = pending_upload.get_untracked() else {
+                return;
+            };
+            uploading.set(true);
+            upload_err.set(None);
+            spawn_local(async move {
+                match api::upload_audio(&pending.song_id, kind, pending.file).await {
+                    Ok(_) => {
+                        uploading.set(false);
+                        pending_upload.set(None);
+                        banner.set(Some(Banner {
+                            is_error: false,
+                            text: format!(
+                                "Audio {} berhasil dipasang ke \"{}\".",
+                                audio_kind_label(kind),
+                                pending.song_title
+                            ),
+                        }));
+                        songs_tick.update(|n| *n += 1);
+                    }
+                    Err(e) => {
+                        uploading.set(false);
+                        upload_err.set(Some(studio_error_message(&e)));
+                    }
+                }
+            });
+        };
+
+        view! {
+            <header class="bar st-bar">
+                <h1>"KaliTune Studio"</h1>
+                <div class="st-bar-right">
+                    <A href="/" attr:class="btn small">"Tampilan HP"</A>
+                </div>
+            </header>
+
+            <main class="st-wrap">
+                // Kartu alamat HP + QR
+                <section class="st-card st-connect" aria-label="Hubungkan HP">
+                    <Suspense fallback=|| view! { <div class="st-muted">"Memuat alamat HP…"</div> }>
+                        {move || {
+                            info.get().map(|res| match res {
+                                Ok(data) => {
+                                    let qr_src = svg_data_uri(&data.qr_svg);
+                                    let urls = if data.urls.is_empty() {
+                                        let origin = browser_origin();
+                                        if origin.is_empty() { Vec::new() } else { vec![origin] }
+                                    } else {
+                                        data.urls
+                                    };
+                                    view! {
+                                        <div class="st-connect-inner">
+                                            <img
+                                                class="st-qr"
+                                                src=qr_src
+                                                alt="Kode QR untuk membuka KaliTune di HP"
+                                            />
+                                            <div class="st-connect-info">
+                                                <div class="st-connect-title">"Buka di HP (Wi-Fi yang sama)"</div>
+                                                <div class="st-urls">
+                                                    {urls.into_iter().map(|u| view! {
+                                                        <code class="st-url">{u}</code>
+                                                    }).collect_view()}
+                                                </div>
+                                                <p class="st-hint">
+                                                    "Pindai kode QR atau ketik alamat di atas pada browser HP. "
+                                                    "Seret file audio (.mp3, .m4a, .ogg, .wav) ke baris lagu untuk memasang iringan."
+                                                </p>
+                                            </div>
+                                        </div>
+                                    }.into_any()
+                                }
+                                Err(e) => view! {
+                                    <p class="st-error">{studio_error_message(&e)}</p>
+                                }.into_any(),
+                            })
+                        }}
+                    </Suspense>
+                </section>
+
+                // Banner status
+                {move || banner.get().map(|b| view! {
+                    <div
+                        class=if b.is_error { "st-banner st-banner-err" } else { "st-banner st-banner-ok" }
+                        role=if b.is_error { "alert" } else { "status" }
+                    >
+                        <span>{b.text}</span>
+                        <button
+                            type="button"
+                            class="st-banner-close"
+                            aria-label="Tutup pesan"
+                            on:click=move |_| banner.set(None)
+                        >"×"</button>
+                    </div>
+                })}
+
+                <div class="st-grid">
+                    // Kolom kiri: Tabel lagu
+                    <section class="st-card st-list-card">
+                        <div class="st-card-head">
+                            <h2>"Daftar lagu"</h2>
+                            <span class="st-muted st-drop-tip">"Seret file audio ke baris lagu"</span>
+                        </div>
+                        <Suspense fallback=|| view! { <div class="state">"Memuat lagu…"</div> }>
+                            {move || {
+                                songs.get().map(|res| match res {
+                                    Ok(list) if list.is_empty() => view! {
+                                        <div class="state">
+                                            <p>"Belum ada lagu. Buat lagu pertama di formulir sebelah kanan."</p>
+                                        </div>
+                                    }.into_any(),
+                                    Ok(list) => view! {
+                                        <div class="st-table-wrap">
+                                            <table class="st-table">
+                                                <thead>
+                                                    <tr>
+                                                        <th>"Judul"</th>
+                                                        <th>"Artis"</th>
+                                                        <th>"BPM"</th>
+                                                        <th>"Bilah"</th>
+                                                        <th>"Iringan"</th>
+                                                        <th class="st-col-acts">"Aksi"</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody>
+                                                    {list.into_iter().map(|s| {
+                                                        let id_over = s.id.clone();
+                                                        let id_over_cls = s.id.clone();
+                                                        let id_leave = s.id.clone();
+                                                        let id_drop = s.id.clone();
+                                                        let title_drop = s.title.clone();
+                                                        let id_pick = s.id.clone();
+                                                        let title_pick = s.title.clone();
+                                                        let id_play = s.id.clone();
+                                                        let title_play = s.title.clone();
+                                                        let id_rename = s.id.clone();
+                                                        let id_del = s.id.clone();
+                                                        let title_del = s.title.clone();
+                                                        let edit_href = format!("/studio/{}", s.id);
+                                                        let artist = if s.artist.trim().is_empty() {
+                                                            "—".to_string()
+                                                        } else {
+                                                            s.artist.clone()
+                                                        };
+
+                                                        view! {
+                                                            <tr
+                                                                class="st-row"
+                                                                class:drop-target=move || {
+                                                                    drag_over.get().as_deref() == Some(id_over_cls.as_str())
+                                                                }
+                                                                on:dragover=move |ev: DragEvent| {
+                                                                    ev.prevent_default();
+                                                                    if drag_over.get_untracked().as_deref() != Some(id_over.as_str()) {
+                                                                        drag_over.set(Some(id_over.clone()));
+                                                                    }
+                                                                }
+                                                                on:dragleave=move |ev: DragEvent| {
+                                                                    let still_inside = ev
+                                                                        .current_target()
+                                                                        .and_then(|t| t.dyn_into::<Node>().ok())
+                                                                        .zip(
+                                                                            ev.related_target()
+                                                                                .and_then(|t| t.dyn_into::<Node>().ok()),
+                                                                        )
+                                                                        .is_some_and(|(cur, rel)| cur.contains(Some(&rel)));
+                                                                    if !still_inside
+                                                                        && drag_over.get_untracked().as_deref() == Some(id_leave.as_str())
+                                                                    {
+                                                                        drag_over.set(None);
+                                                                    }
+                                                                }
+                                                                on:drop=move |ev: DragEvent| {
+                                                                    ev.prevent_default();
+                                                                    drag_over.set(None);
+                                                                    let file = ev
+                                                                        .data_transfer()
+                                                                        .and_then(|dt| dt.files())
+                                                                        .and_then(|fs| fs.get(0));
+                                                                    match file {
+                                                                        Some(f) => queue_audio_file(
+                                                                            id_drop.clone(),
+                                                                            title_drop.clone(),
+                                                                            f,
+                                                                        ),
+                                                                        None => {
+                                                                            leptos::logging::error!("drop tanpa file audio");
+                                                                            banner.set(Some(Banner {
+                                                                                is_error: true,
+                                                                                text: "Tidak ada file audio yang dijatuhkan.".to_string(),
+                                                                            }));
+                                                                        }
+                                                                    }
+                                                                }
+                                                            >
+                                                                <td class="st-cell-title">{s.title}</td>
+                                                                <td class="st-cell-artist">{artist}</td>
+                                                                <td class="st-num">{format_bpm(s.bpm)}</td>
+                                                                <td class="st-nowrap">{bilah_label(s.keys)}</td>
+                                                                <td class="st-cell-audio">
+                                                                    {if s.has_audio {
+                                                                        view! {
+                                                                            <span class="st-audio-badge" title="Ada audio iringan">"♪ Ada"</span>
+                                                                        }.into_any()
+                                                                    } else {
+                                                                        view! {
+                                                                            <span class="st-muted">"—"</span>
+                                                                        }.into_any()
+                                                                    }}
+                                                                    <label class="st-attach-label" title="Pilih file audio untuk dipasang">
+                                                                        "+ Audio"
+                                                                        <input
+                                                                            type="file"
+                                                                            class="st-file-input"
+                                                                            accept=".mp3,.m4a,.ogg,.wav,audio/mpeg,audio/mp4,audio/ogg,audio/wav"
+                                                                            on:change=move |ev: Event| {
+                                                                                let Some(input) = ev
+                                                                                    .target()
+                                                                                    .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+                                                                                else {
+                                                                                    leptos::logging::error!("target input file tidak valid");
+                                                                                    return;
+                                                                                };
+                                                                                let file = input.files().and_then(|fs| fs.get(0));
+                                                                                input.set_value("");
+                                                                                if let Some(f) = file {
+                                                                                    queue_audio_file(
+                                                                                        id_pick.clone(),
+                                                                                        title_pick.clone(),
+                                                                                        f,
+                                                                                    );
+                                                                                }
+                                                                            }
+                                                                        />
+                                                                    </label>
+                                                                </td>
+                                                                <td class="st-acts">
+                                                                    <A href=edit_href attr:class="btn small st-btn-primary">"Edit"</A>
+                                                                    <button
+                                                                        type="button"
+                                                                        class="btn small"
+                                                                        on:click=move |_| {
+                                                                            let id = id_play.clone();
+                                                                            let title = title_play.clone();
+                                                                            spawn_local(async move {
+                                                                                match api::play_on_phone(&id).await {
+                                                                                    Ok(()) => banner.set(Some(Banner {
+                                                                                        is_error: false,
+                                                                                        text: format!("Mengirim \"{title}\" ke HP."),
+                                                                                    })),
+                                                                                    Err(e) => banner.set(Some(Banner {
+                                                                                        is_error: true,
+                                                                                        text: studio_error_message(&e),
+                                                                                    })),
+                                                                                }
+                                                                            });
+                                                                        }
+                                                                    >"Coba di HP"</button>
+                                                                    <button
+                                                                        type="button"
+                                                                        class="btn small"
+                                                                        on:click=move |_| on_start_rename(id_rename.clone())
+                                                                    >"Ganti nama"</button>
+                                                                    <button
+                                                                        type="button"
+                                                                        class="btn small st-btn-danger"
+                                                                        on:click=move |_| {
+                                                                            delete_err.set(None);
+                                                                            delete_target.set(Some(DeleteTarget {
+                                                                                id: id_del.clone(),
+                                                                                title: title_del.clone(),
+                                                                            }));
+                                                                        }
+                                                                    >"Hapus"</button>
+                                                                </td>
+                                                            </tr>
+                                                        }
+                                                    }).collect_view()}
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    }.into_any(),
+                                    Err(e) => view! {
+                                        <div class="state">
+                                            <p class="st-error">{studio_error_message(&e)}</p>
+                                            <button
+                                                type="button"
+                                                class="btn small"
+                                                on:click=move |_| songs_tick.update(|n| *n += 1)
+                                            >"Coba lagi"</button>
+                                        </div>
+                                    }.into_any(),
+                                })
+                            }}
+                        </Suspense>
+                    </section>
+
+                    // Kolom kanan: Form "Lagu baru"
+                    <section class="st-card st-form-card">
+                        <h2>"Lagu baru"</h2>
+                        <form class="st-form" on:submit=on_create_submit>
+                            <label class="st-field">
+                                <span>"Judul"</span>
+                                <input
+                                    type="text"
+                                    required=true
+                                    placeholder="Mis. Twinkle Star"
+                                    prop:value=move || new_title.get()
+                                    on:input=move |ev| new_title.set(event_target_value(&ev))
+                                />
+                            </label>
+
+                            <div class="st-form-row">
+                                <label class="st-field">
+                                    <span>"Tempo (BPM)"</span>
+                                    <input
+                                        type="number"
+                                        min="20"
+                                        max="300"
+                                        step="any"
+                                        prop:value=move || new_bpm.get()
+                                        on:input=move |ev| new_bpm.set(event_target_value(&ev))
+                                    />
+                                </label>
+
+                                <label class="st-field">
+                                    <span>"Bilah"</span>
+                                    <select
+                                        prop:value=move || new_keys.get().to_string()
+                                        on:change=move |ev| {
+                                            if let Ok(k) = event_target_value(&ev).parse::<u8>() {
+                                                new_keys.set(k);
+                                            }
+                                        }
+                                    >
+                                        <option value="17">"17 bilah"</option>
+                                        <option value="10">"10 bilah"</option>
+                                    </select>
+                                </label>
+                            </div>
+
+                            <label class="st-field">
+                                <span>"Tab angka (opsional)"</span>
+                                <textarea
+                                    rows="5"
+                                    placeholder="Contoh: 1 1 5 5 6 6 5:2"
+                                    prop:value=move || new_tab.get()
+                                    on:input=move |ev| new_tab.set(event_target_value(&ev))
+                                />
+                            </label>
+
+                            {move || new_tab.get().trim().is_empty().then(|| view! {
+                                <p class="st-hint st-empty-tab-note">{MSG_EMPTY_TAB}</p>
+                            })}
+
+                            <button
+                                type="submit"
+                                class="btn st-btn-primary st-submit"
+                                prop:disabled=move || creating.get()
+                            >
+                                {move || if creating.get() { "Membuat…" } else { "Buat lagu" }}
+                            </button>
+
+                            {move || create_err.get().map(|msg| view! {
+                                <p class="st-error" role="alert">{msg}</p>
+                            })}
+                        </form>
+                    </section>
+                </div>
+            </main>
+
+            // Dialog konfirmasi hapus lagu
+            {move || delete_target.get().map(|target| {
+                let prompt = delete_confirm_text(&target.title);
+                view! {
+                    <div class="st-modal-backdrop" role="dialog" aria-modal="true">
+                        <div class="st-modal">
+                            <h3>"Konfirmasi hapus"</h3>
+                            <p>{prompt}</p>
+                            {move || delete_err.get().map(|msg| view! {
+                                <p class="st-error" role="alert">{msg}</p>
+                            })}
+                            <div class="st-modal-acts">
+                                <button
+                                    type="button"
+                                    class="btn small"
+                                    prop:disabled=move || deleting.get()
+                                    on:click=move |_| {
+                                        delete_target.set(None);
+                                        delete_err.set(None);
+                                    }
+                                >"Batal"</button>
+                                <button
+                                    type="button"
+                                    class="btn small st-btn-danger"
+                                    prop:disabled=move || deleting.get()
+                                    on:click=on_confirm_delete
+                                >
+                                    {move || if deleting.get() { "Menghapus…" } else { "Hapus" }}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                }
+            })}
+
+            // Dialog ganti nama / artis
+            {move || rename_song.get().map(|_| {
+                view! {
+                    <div class="st-modal-backdrop" role="dialog" aria-modal="true">
+                        <div class="st-modal">
+                            <h3>"Ganti nama lagu"</h3>
+                            <form class="st-form" on:submit=on_rename_submit>
+                                <label class="st-field">
+                                    <span>"Judul"</span>
+                                    <input
+                                        type="text"
+                                        required=true
+                                        prop:value=move || rename_title.get()
+                                        on:input=move |ev| rename_title.set(event_target_value(&ev))
+                                    />
+                                </label>
+                                <label class="st-field">
+                                    <span>"Artis (opsional)"</span>
+                                    <input
+                                        type="text"
+                                        prop:value=move || rename_artist.get()
+                                        on:input=move |ev| rename_artist.set(event_target_value(&ev))
+                                    />
+                                </label>
+                                {move || rename_err.get().map(|msg| view! {
+                                    <p class="st-error" role="alert">{msg}</p>
+                                })}
+                                <div class="st-modal-acts">
+                                    <button
+                                        type="button"
+                                        class="btn small"
+                                        prop:disabled=move || rename_saving.get()
+                                        on:click=move |_| {
+                                            rename_song.set(None);
+                                            rename_err.set(None);
+                                        }
+                                    >"Batal"</button>
+                                    <button
+                                        type="submit"
+                                        class="btn small st-btn-primary"
+                                        prop:disabled=move || rename_saving.get()
+                                    >
+                                        {move || if rename_saving.get() { "Menyimpan…" } else { "Simpan" }}
+                                    </button>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+                }
+            })}
+
+            // Dialog tempel audio ("Pasang sebagai: Asli / Tanpa vokal")
+            {move || pending_upload.get().map(|pending| {
+                let file_name = pending.file.name();
+                let size_text = format_file_size(safe_file_size(pending.file.size()));
+                let song_title = pending.song_title.clone();
+                let suggested = pending.suggested;
+                view! {
+                    <div class="st-modal-backdrop" role="dialog" aria-modal="true">
+                        <div class="st-modal">
+                            <h3>"Pasang sebagai:"</h3>
+                            <p class="st-modal-meta">
+                                <strong>{song_title}</strong>
+                                <br/>
+                                <span class="st-muted">{format!("{file_name} ({size_text})")}</span>
+                            </p>
+                            {move || uploading.get().then(|| view! {
+                                <p class="st-uploading" role="status">"Mengunggah…"</p>
+                            })}
+                            {move || upload_err.get().map(|msg| view! {
+                                <p class="st-error" role="alert">{msg}</p>
+                            })}
+                            <div class="st-modal-acts">
+                                <button
+                                    type="button"
+                                    class=if suggested == AudioKind::Original {
+                                        "btn small st-btn-primary"
+                                    } else {
+                                        "btn small"
+                                    }
+                                    prop:disabled=move || uploading.get()
+                                    on:click=move |_| start_upload(AudioKind::Original)
+                                >"Asli"</button>
+                                <button
+                                    type="button"
+                                    class=if suggested == AudioKind::Backing {
+                                        "btn small st-btn-primary"
+                                    } else {
+                                        "btn small"
+                                    }
+                                    prop:disabled=move || uploading.get()
+                                    on:click=move |_| start_upload(AudioKind::Backing)
+                                >"Tanpa vokal"</button>
+                                <button
+                                    type="button"
+                                    class="btn small"
+                                    prop:disabled=move || uploading.get()
+                                    on:click=move |_| {
+                                        pending_upload.set(None);
+                                        upload_err.set(None);
+                                    }
+                                >"Batal"</button>
+                            </div>
+                        </div>
+                    </div>
+                }
+            })}
+        }
+    }
+
+    /// Halaman sementara `/studio/:id` (editor penuh dikerjakan di Task 7).
+    #[component]
+    pub fn StudioEditor() -> impl IntoView {
+        let is_desktop = use_is_desktop();
+
+        view! {
+            <Show
+                when=move || is_desktop.get()
+                fallback=|| view! { <NarrowScreenNotice/> }
+            >
+                <StudioEditorPlaceholder/>
+            </Show>
+        }
+    }
+
+    #[component]
+    fn StudioEditorPlaceholder() -> impl IntoView {
+        let params = use_params_map();
+        let query = use_query_map();
+        let attempt = RwSignal::new(0u32);
+        let song = LocalResource::new(move || {
+            attempt.get();
+            let id = params.get().get("id").unwrap_or_default();
+            async move { api::get_song(&id).await }
+        });
+        let empty_tab_notice = move || query.get().get("kosong").as_deref() == Some("1");
+        let play_status = RwSignal::new(Option::<Banner>::None);
+
+        view! {
+            <header class="bar st-bar">
+                <A href="/studio" attr:class="btn small">"← Kembali"</A>
+                <h1>"KaliTune Studio"</h1>
+            </header>
+            <main class="st-wrap">
+                {move || empty_tab_notice().then(|| view! {
+                    <div class="st-banner st-banner-ok" role="status">
+                        <span>{MSG_EMPTY_TAB}</span>
+                    </div>
+                })}
+                {move || play_status.get().map(|b| view! {
+                    <div
+                        class=if b.is_error { "st-banner st-banner-err" } else { "st-banner st-banner-ok" }
+                        role=if b.is_error { "alert" } else { "status" }
+                    >
+                        <span>{b.text}</span>
+                    </div>
+                })}
+                <section class="st-card">
+                    <Suspense fallback=|| view! { <div class="state">"Memuat lagu…"</div> }>
+                        {move || {
+                            song.get().map(|res| match res {
+                                Ok(s) => {
+                                    let id = s.id.clone();
+                                    let title = s.title.clone();
+                                    let note_count = s.notes.len();
+                                    let audio_desc = if s.audio.is_empty() {
+                                        "Belum ada audio iringan".to_string()
+                                    } else {
+                                        s.audio
+                                            .iter()
+                                            .map(|a| format!("{} ({})", audio_kind_label(a.kind), a.file))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    };
+                                    view! {
+                                        <h2>{s.title}</h2>
+                                        <p class="st-muted">
+                                            {format!(
+                                                "{} BPM · {} · {} not · {}",
+                                                format_bpm(s.bpm),
+                                                bilah_label(s.keys),
+                                                note_count,
+                                                audio_desc
+                                            )}
+                                        </p>
+                                        <p class="st-hint">
+                                            "Editor not lengkap untuk lagu ini akan ditambahkan pada tahap berikutnya."
+                                        </p>
+                                        <div class="st-acts">
+                                            <button
+                                                type="button"
+                                                class="btn small st-btn-primary"
+                                                on:click=move |_| {
+                                                    let id = id.clone();
+                                                    let title = title.clone();
+                                                    spawn_local(async move {
+                                                        match api::play_on_phone(&id).await {
+                                                            Ok(()) => play_status.set(Some(Banner {
+                                                                is_error: false,
+                                                                text: format!("Mengirim \"{title}\" ke HP."),
+                                                            })),
+                                                            Err(e) => play_status.set(Some(Banner {
+                                                                is_error: true,
+                                                                text: studio_error_message(&e),
+                                                            })),
+                                                        }
+                                                    });
+                                                }
+                                            >"Coba di HP"</button>
+                                            <A href="/studio" attr:class="btn small">"Kembali ke daftar"</A>
+                                        </div>
+                                    }.into_any()
+                                }
+                                Err(e) => view! {
+                                    <div class="state">
+                                        <p class="st-error">{studio_error_message(&e)}</p>
+                                        <button
+                                            type="button"
+                                            class="btn small"
+                                            on:click=move |_| attempt.update(|n| *n += 1)
+                                        >"Coba lagi"</button>
+                                    </div>
+                                }.into_any(),
+                            })
+                        }}
+                    </Suspense>
+                </section>
+            </main>
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use ui::{StudioEditor, StudioHome};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_width_threshold() {
+        assert!(!is_desktop_width(375.0));
+        assert!(!is_desktop_width(1023.9));
+        assert!(is_desktop_width(1024.0));
+        assert!(is_desktop_width(1280.0));
+        assert!(!is_desktop_width(f64::NAN));
+    }
+
+    #[test]
+    fn prepare_new_song_validates_and_defaults_empty_tab() {
+        let empty = prepare_new_song("  Twinkle  ", "100", 17, "   ").unwrap();
+        assert_eq!(empty.title, "Twinkle");
+        assert_eq!(empty.bpm, 100.0);
+        assert_eq!(empty.keys, 17);
+        assert_eq!(empty.tab, "1");
+        assert!(empty.used_default_tab);
+
+        let with_tab = prepare_new_song("Lagu", "92.5", 10, " 1 1 5 5 ").unwrap();
+        assert_eq!(with_tab.tab, "1 1 5 5");
+        assert!(!with_tab.used_default_tab);
+        assert_eq!(with_tab.bpm, 92.5);
+        assert_eq!(with_tab.keys, 10);
+
+        assert!(prepare_new_song("   ", "100", 17, "1").is_err());
+        assert!(prepare_new_song("A", "19", 17, "1").is_err());
+        assert!(prepare_new_song("A", "301", 17, "1").is_err());
+        assert!(prepare_new_song("A", "abc", 17, "1").is_err());
+        assert!(prepare_new_song("A", "100", 12, "1").is_err());
+    }
+
+    #[test]
+    fn audio_mime_and_validation() {
+        assert_eq!(audio_mime_for("song.MP3", ""), Some("audio/mpeg"));
+        assert_eq!(
+            audio_mime_for("track.m4a", "audio/x-m4a"),
+            Some("audio/mp4")
+        );
+        assert_eq!(audio_mime_for("clip.wav", ""), Some("audio/wav"));
+        assert_eq!(audio_mime_for("clip.ogg", ""), Some("audio/ogg"));
+        assert_eq!(audio_mime_for("noext", "audio/x-wav"), Some("audio/wav"));
+        assert_eq!(
+            audio_mime_for("noext", "audio/mpeg; charset=utf-8"),
+            Some("audio/mpeg")
+        );
+        assert_eq!(audio_mime_for("notes.txt", "text/plain"), None);
+
+        assert_eq!(validate_audio_file("a.wav", "", 1024), Ok("audio/wav"));
+        assert_eq!(
+            validate_audio_file("a.mp3", "", MAX_AUDIO_BYTES),
+            Ok("audio/mpeg")
+        );
+        assert_eq!(
+            validate_audio_file("a.mp3", "", MAX_AUDIO_BYTES + 1),
+            Err(ERR_AUDIO_TOO_LARGE)
+        );
+        assert!(validate_audio_file("a.mp3", "", 0).is_err());
+        assert!(validate_audio_file("doc.pdf", "application/pdf", 100).is_err());
+    }
+
+    #[test]
+    fn safe_size_handles_extremes() {
+        assert_eq!(safe_file_size(-5.0), 0);
+        assert_eq!(safe_file_size(0.0), 0);
+        assert_eq!(safe_file_size(1234.0), 1234);
+        assert_eq!(safe_file_size(MAX_AUDIO_BYTES as f64), MAX_AUDIO_BYTES);
+        assert!(safe_file_size((MAX_AUDIO_BYTES + 1) as f64) > MAX_AUDIO_BYTES);
+        assert!(safe_file_size(f64::INFINITY) > MAX_AUDIO_BYTES);
+    }
+
+    #[test]
+    fn guess_kind_from_filename() {
+        assert_eq!(
+            guess_audio_kind("Kahitna - Cantik.mp3"),
+            AudioKind::Original
+        );
+        assert_eq!(
+            guess_audio_kind("Kahitna - Cantik (Instrumental).mp3"),
+            AudioKind::Backing
+        );
+        assert_eq!(guess_audio_kind("song_backing.wav"), AudioKind::Backing);
+        assert_eq!(guess_audio_kind("lagu tanpa vokal.m4a"), AudioKind::Backing);
+        assert_eq!(guess_audio_kind("track-no-vocals.ogg"), AudioKind::Backing);
+        assert_eq!(guess_audio_kind("my_karaoke_mix.mp3"), AudioKind::Backing);
+        // "inst" inside another word should NOT trigger Backing
+        assert_eq!(guess_audio_kind("Destination.mp3"), AudioKind::Original);
+    }
+
+    #[test]
+    fn base64_and_svg_uri() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"<svg/>"), "PHN2Zy8+");
+        assert_eq!(svg_data_uri("<svg/>"), "data:image/svg+xml;base64,PHN2Zy8+");
+    }
+
+    #[test]
+    fn formatting_and_messages() {
+        assert_eq!(format_bpm(100.0), "100");
+        assert_eq!(format_bpm(96.5), "96.5");
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(2048), "2.0 KB");
+        assert_eq!(format_file_size(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(
+            delete_confirm_text("Twinkle"),
+            "Hapus lagu \"Twinkle\"? Ini tidak bisa dibatalkan."
+        );
+        assert_eq!(
+            studio_error_message(&ApiError::Status(
+                409,
+                "Lagu sudah diubah di tempat lain. Muat ulang dulu.".into()
+            )),
+            "Lagu sudah diubah di tempat lain. Muat ulang dulu."
+        );
+        assert_eq!(
+            studio_error_message(&ApiError::Status(404, String::new())),
+            "Lagu tidak ditemukan."
+        );
+    }
+}

@@ -1,4 +1,4 @@
-//! Kerangka aplikasi: rute `/` (daftar lagu) dan `/latihan/:id`.
+//! Kerangka aplikasi: rute `/` (daftar lagu), `/latihan/:id`, `/studio`, dan `/studio/:id`.
 
 use leptos::prelude::*;
 use leptos_router::components::{A, Route, Router, Routes};
@@ -9,6 +9,7 @@ use crate::{
     errors::{ApiError, user_message},
     fmt::bilah_label,
     practice::PracticePage,
+    studio::{StudioEditor, StudioHome},
 };
 
 /// Pesan galat + tombol "Coba lagi".
@@ -29,6 +30,8 @@ pub fn App() -> impl IntoView {
             <Routes fallback=|| view! { <NotFound/> }>
                 <Route path=path!("/") view=SongList/>
                 <Route path=path!("/latihan/:id") view=PracticePage/>
+                <Route path=path!("/studio") view=StudioHome/>
+                <Route path=path!("/studio/:id") view=StudioEditor/>
             </Routes>
         </Router>
     }
@@ -84,6 +87,9 @@ fn SongList() -> impl IntoView {
                     })
                 }}
             </Suspense>
+            <footer class="home-foot">
+                <A href="/studio" attr:class="studio-link">"Studio (laptop)"</A>
+            </footer>
         </main>
     }
 }
