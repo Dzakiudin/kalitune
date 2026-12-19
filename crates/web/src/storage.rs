@@ -2,7 +2,10 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 
-pub const KEY_CAL: &str = "kalitune.cal";
+/// Kunci kalibrasi per jumlah bilah, mis. `kalitune.cal.17`.
+pub fn cal_key(keys: u8) -> String {
+    format!("kalitune.cal.{keys}")
+}
 #[allow(dead_code)] // dipakai Task 10
 pub const KEY_PREFS: &str = "kalitune.prefs";
 

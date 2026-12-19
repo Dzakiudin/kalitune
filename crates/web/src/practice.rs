@@ -26,7 +26,7 @@ use crate::{
     app::error_view,
     audio::Synth,
     stage,
-    storage::{self, KEY_CAL},
+    storage::{self, cal_key},
 };
 
 /// State yang hidup selama halaman latihan terbuka.
@@ -85,6 +85,9 @@ impl Rt {
     fn resize(&mut self) {
         let Some(parent) = self.canvas.parent_element() else { return };
         let r = parent.get_bounding_client_rect();
+        if r.width() < 1.0 || r.height() < 1.0 {
+            return;
+        }
         let dpr = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio()).max(1.0);
         self.w = r.width();
         self.h = r.height();
@@ -94,7 +97,7 @@ impl Rt {
         let before = self.cal.clone();
         self.cal.clamp(self.w, self.h);
         if self.cal != before {
-            storage::save(KEY_CAL, &self.cal);
+            storage::save(&cal_key(self.cal.keys), &self.cal);
         }
     }
 
@@ -120,7 +123,9 @@ impl Rt {
             *f = (*f - dt * 3.0).max(0.0);
         }
         stage::draw(&self.ctx, self.w, self.h, &self.song, &self.player, &self.cal, &self.flash, self.calibrating);
-        stage::draw_missing(&self.ctx, self.missing, self.song.keys);
+        if !self.calibrating {
+            stage::draw_missing(&self.ctx, self.missing, self.song.keys);
+        }
         ended
     }
 }
@@ -138,12 +143,12 @@ fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared) {
     let r = parent.get_bounding_client_rect();
     let (w, h) = (r.width(), r.height());
 
-    let saved = storage::load::<Calibration>(KEY_CAL).filter(|c| c.keys == song.keys);
+    let saved = storage::load::<Calibration>(&cal_key(song.keys)).filter(|c| c.keys == song.keys);
     let had_saved = saved.is_some();
     let mut cal = saved.unwrap_or_else(|| Calibration::default_for(w, h, song.keys));
     cal.clamp(w, h);
-    if !had_saved {
-        storage::save(KEY_CAL, &cal);
+    if !had_saved && w >= 1.0 && h >= 1.0 {
+        storage::save(&cal_key(cal.keys), &cal);
     }
 
     let missing = song.notes.iter().filter(|n| tine_index(song.keys, n.pitch).is_none()).count();
@@ -171,10 +176,12 @@ fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared) {
             rt.resize();
         }
     });
+    if let Some(rt) = shared.borrow_mut().as_mut() {
+        rt.resize();
+    }
     if let Ok(o) = ResizeObserver::new(cb.as_ref().unchecked_ref()) {
         o.observe(&parent);
         if let Some(rt) = shared.borrow_mut().as_mut() {
-            rt.resize();
             rt.observer = Some((o, cb));
         }
     }
@@ -263,10 +270,6 @@ fn PracticeView(song: Song) -> impl IntoView {
         move |_| {
             if let Some(rt) = shared.borrow_mut().as_mut() {
                 rt.ensure_audio();
-                if rt.player.release() {
-                    playing.set(true);
-                    return;
-                }
             }
             playing.update(|p| *p = !*p);
         }
@@ -289,6 +292,15 @@ fn PracticeView(song: Song) -> impl IntoView {
         }
     };
 
+    let on_up = {
+        let shared = shared.clone();
+        move |_: PointerEvent| {
+            if let Some(rt) = shared.borrow_mut().as_mut() {
+                rt.ensure_audio();
+            }
+        }
+    };
+
     view! {
         <div class="practice">
             <header class="bar slim">
@@ -299,7 +311,7 @@ fn PracticeView(song: Song) -> impl IntoView {
                 </button>
             </header>
             <div class="stage">
-                <canvas node_ref=canvas_ref on:pointerdown=on_down></canvas>
+                <canvas node_ref=canvas_ref on:pointerdown=on_down on:pointerup=on_up></canvas>
             </div>
         </div>
     }

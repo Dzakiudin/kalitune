@@ -52,3 +52,10 @@ impl Synth {
         Ok(())
     }
 }
+
+impl Drop for Synth {
+    /// Lepas AudioContext; browser membatasi jumlah konteks yang hidup.
+    fn drop(&mut self) {
+        let _ = self.ctx.close();
+    }
+}
