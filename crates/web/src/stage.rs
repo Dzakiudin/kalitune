@@ -41,6 +41,15 @@ fn label(ctx: &Ctx, t: &Tine, x: f64, y: f64, size: f64, col: &str) {
     }
 }
 
+/// Keadaan overlay kalibrasi yang digambar di atas panggung.
+#[derive(Clone, Copy, Default)]
+pub struct CalView {
+    pub active: bool,
+    /// Mode "Atur per bilah": tanpa bulatan lebar, jalur terpilih disorot.
+    pub per_tine: bool,
+    pub selected: Option<usize>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     ctx: &Ctx,
@@ -50,7 +59,7 @@ pub fn draw(
     player: &Player,
     cal: &Calibration,
     flash: &[f64],
-    calibrating: bool,
+    cv: CalView,
 ) {
     let Some(lay) = layout(cal.keys) else { return };
     let n = lay.len();
@@ -85,7 +94,7 @@ pub fn draw(
     let next_beat = if player.waiting { player.next_beat(song) } else { None };
     for k in visible_range(&song.notes, player.beat, ppb, hy, nh) {
         let note = &song.notes[k];
-        let Some(i) = tine_index(song.keys, note.pitch) else { continue };
+        let Some(i) = tine_index(cal.keys, note.pitch) else { continue };
         let y = hy - (note.beat - player.beat) * ppb;
         let awaited = next_beat.is_some_and(|b| (b - note.beat).abs() < 1e-9);
         let tail = tail_px(note.dur, ppb);
@@ -141,7 +150,7 @@ pub fn draw(
         );
     }
 
-    if calibrating {
+    if cv.active {
         ctx.set_stroke_style_str("#ffd23f");
         ctx.set_line_width(2.0);
         let dash = js_sys::Array::of2(&6.0.into(), &5.0.into());
@@ -151,16 +160,27 @@ pub fn draw(
             ctx.stroke_rect(x - tw / 2.0, hy - 120.0, tw, 120.0 + base);
         }
         let _ = ctx.set_line_dash(&js_sys::Array::new());
-        for hx in [x0, x0 + cal.w] {
-            ctx.set_fill_style_str("#ffd23f");
-            ctx.begin_path();
-            let _ = ctx.arc(hx, hy - 60.0, 18.0, 0.0, TAU);
-            ctx.fill();
-            ctx.set_fill_style_str("#141a4a");
-            ctx.set_font(&format!("800 16px {FONT}"));
-            ctx.set_text_align("center");
-            ctx.set_text_baseline("middle");
-            let _ = ctx.fill_text("↔", hx, hy - 60.0);
+        if cv.per_tine {
+            if let Some(i) = cv.selected.filter(|&i| i < n) {
+                let x = cal.lane_x(i, w);
+                ctx.set_fill_style_str("rgba(255,210,63,.28)");
+                ctx.fill_rect(x - tw / 2.0, 0.0, tw, hy + 3.0 + base);
+                ctx.set_stroke_style_str("#ffd23f");
+                ctx.set_line_width(3.0);
+                ctx.stroke_rect(x - tw / 2.0, 0.0, tw, hy + 3.0 + base);
+            }
+        } else {
+            for hx in [x0, x0 + cal.w] {
+                ctx.set_fill_style_str("#ffd23f");
+                ctx.begin_path();
+                let _ = ctx.arc(hx, hy - 60.0, 18.0, 0.0, TAU);
+                ctx.fill();
+                ctx.set_fill_style_str("#141a4a");
+                ctx.set_font(&format!("800 16px {FONT}"));
+                ctx.set_text_align("center");
+                ctx.set_text_baseline("middle");
+                let _ = ctx.fill_text("↔", hx, hy - 60.0);
+            }
         }
     }
 

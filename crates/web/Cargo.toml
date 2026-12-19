@@ -16,7 +16,7 @@ web-sys = { version = "0.3", features = [
     "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "DomRect",
     "CanvasRenderingContext2d", "CanvasGradient", "TextMetrics", "Performance",
     "Storage", "MouseEvent", "PointerEvent", "KeyboardEvent", "Event", "EventTarget",
-    "ResizeObserver", "ResizeObserverEntry",
+    "ResizeObserver", "ResizeObserverEntry", "HtmlDetailsElement",
     "AudioContext", "AudioContextState", "AudioDestinationNode", "AudioNode", "AudioParam",
     "GainNode", "OscillatorNode", "OscillatorType",
 ] }

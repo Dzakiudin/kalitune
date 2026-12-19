@@ -9,12 +9,17 @@ mod geom;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod controls;
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod calib_ops;
+
 #[cfg(target_arch = "wasm32")]
 mod api;
 #[cfg(target_arch = "wasm32")]
 mod app;
 #[cfg(target_arch = "wasm32")]
 mod audio;
+#[cfg(target_arch = "wasm32")]
+mod calib_panel;
 #[cfg(target_arch = "wasm32")]
 mod practice;
 #[cfg(target_arch = "wasm32")]

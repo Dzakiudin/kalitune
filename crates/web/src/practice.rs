@@ -28,11 +28,13 @@ use crate::{
     api,
     app::error_view,
     audio::Synth,
+    calib_ops::{self, Grab},
+    calib_panel::CalibPanel,
     controls::{
         self, KeyAction, ModePref, Prefs, SPEED_MAX, SPEED_MIN, SPEED_STEP, loop_range,
         progress_fraction, ramp_for, round_half, seek_beat, speed_to_pct,
     },
-    stage,
+    stage::{self, CalView},
     storage::{self, KEY_PREFS, cal_key},
 };
 
@@ -43,6 +45,18 @@ struct Ui {
     speed_pct: RwSignal<u32>,
     progress: RwSignal<f64>,
     calibrating: RwSignal<bool>,
+    /// Mode "Atur per bilah" di panel kalibrasi.
+    per_tine: RwSignal<bool>,
+    /// Jalur terpilih di mode per bilah.
+    selected: RwSignal<Option<usize>>,
+}
+
+/// Seretan kalibrasi yang sedang berjalan: apa yang dipegang, titik awal, dan kalibrasi awal.
+struct Drag {
+    grab: Grab,
+    x: f64,
+    y: f64,
+    start: Calibration,
 }
 
 /// Pendengar event yang dilepas otomatis saat dibuang (halaman ditinggalkan).
@@ -73,7 +87,7 @@ impl Drop for Listener {
 }
 
 /// State yang hidup selama halaman latihan terbuka.
-struct Rt {
+pub(crate) struct Rt {
     song: Song,
     player: Player,
     cal: Calibration,
@@ -88,6 +102,11 @@ struct Rt {
     len: f64,
     sound: bool,
     calibrating: bool,
+    per_tine: bool,
+    selected: Option<usize>,
+    drag: Option<Drag>,
+    /// Panggung belum terukur saat setup (0 px): bawaan dan `lead` dihitung saat ukuran pertama.
+    deferred_init: bool,
     observer: Option<(ResizeObserver, Closure<dyn FnMut()>)>,
 }
 
@@ -99,7 +118,7 @@ impl Drop for Rt {
     }
 }
 
-type Shared = Rc<RefCell<Option<Rt>>>;
+pub(crate) type Shared = Rc<RefCell<Option<Rt>>>;
 type FrameCb = Closure<dyn FnMut(f64)>;
 
 impl Rt {
@@ -146,9 +165,87 @@ impl Rt {
         self.canvas.set_width((self.w * dpr).round() as u32);
         self.canvas.set_height((self.h * dpr).round() as u32);
         let _ = self.ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+        if self.deferred_init {
+            self.deferred_init = false;
+            self.cal = Calibration::default_for(self.w, self.h, self.cal.keys);
+            storage::save(&cal_key(self.cal.keys), &self.cal);
+            let lead = self.lead();
+            self.player.restart(lead);
+            return;
+        }
         let before = self.cal.clone();
         self.cal.clamp(self.w, self.h);
         if self.cal != before {
+            storage::save(&cal_key(self.cal.keys), &self.cal);
+        }
+    }
+
+    /// Salin keadaan UI kalibrasi (dibaca di rAF dan di awal tiap pointer).
+    fn sync_ui(&mut self, ui: Ui) {
+        self.calibrating = ui.calibrating.get_untracked();
+        self.per_tine = ui.per_tine.get_untracked();
+    }
+
+    fn measured(&self) -> bool {
+        self.w >= 1.0 && self.h >= 1.0
+    }
+
+    /// Ubah kalibrasi lewat `f(cal, lebar, tinggi)`, jepit, simpan, dan kembalikan salinannya.
+    pub(crate) fn edit_cal(&mut self, f: impl FnOnce(&mut Calibration, f64, f64)) -> Calibration {
+        f(&mut self.cal, self.w, self.h);
+        if self.measured() {
+            self.cal.clamp(self.w, self.h);
+            storage::save(&cal_key(self.cal.keys), &self.cal);
+        }
+        self.cal.clone()
+    }
+
+    pub(crate) fn cal_snapshot(&self) -> Calibration {
+        self.cal.clone()
+    }
+
+    /// Ganti jumlah bilah: pakai kalibrasi tersimpan untuk jumlah itu atau bawaan.
+    /// Jalur lagu dihitung ulang terhadap tata letak baru.
+    pub(crate) fn switch_keys(&mut self, keys: u8) -> Calibration {
+        let mut cal = storage::load::<Calibration>(&cal_key(keys))
+            .filter(|c| c.keys == keys)
+            .unwrap_or_else(|| Calibration::default_for(self.w, self.h, keys));
+        if self.measured() {
+            cal.clamp(self.w, self.h);
+            storage::save(&cal_key(keys), &cal);
+        }
+        self.cal = cal;
+        self.flash = vec![0.0; self.cal.keys as usize];
+        self.selected = None;
+        self.drag = None;
+        self.missing = missing_notes(&self.song, self.cal.keys);
+        self.cal.clone()
+    }
+
+    /// Jari menyentuh panggung saat kalibrasi. True bila yang berubah adalah jalur terpilih.
+    fn calib_down(&mut self, x: f64, y: f64) -> Option<usize> {
+        if self.per_tine {
+            if let Some(lane) = self.cal.lane_at(x, self.w) {
+                self.selected = Some(lane);
+                return Some(lane);
+            }
+            return None;
+        }
+        let grab = calib_ops::grab_at(&self.cal, x, y, self.w, self.h);
+        self.drag = Some(Drag { grab, x, y, start: self.cal.clone() });
+        None
+    }
+
+    fn calib_move(&mut self, x: f64, y: f64) {
+        let Some(d) = &self.drag else { return };
+        let (grab, dx, dy) = (d.grab, x - d.x, y - d.y);
+        let start = d.start.clone();
+        calib_ops::apply_drag(&mut self.cal, &start, grab, dx, dy, self.h);
+    }
+
+    fn calib_up(&mut self) {
+        if self.drag.take().is_some() && self.measured() {
+            self.cal.clamp(self.w, self.h);
             storage::save(&cal_key(self.cal.keys), &self.cal);
         }
     }
@@ -163,7 +260,7 @@ impl Rt {
         if playing {
             let d = beats_for(dt, self.song.bpm, self.player.speed);
             for k in self.player.advance(&self.song, d) {
-                if let Some(lane) = tine_index(self.song.keys, self.song.notes[k].pitch) {
+                if let Some(lane) = tine_index(self.cal.keys, self.song.notes[k].pitch) {
                     self.pluck_lane(lane);
                 }
             }
@@ -184,13 +281,24 @@ impl Rt {
             &self.player,
             &self.cal,
             &self.flash,
-            self.calibrating,
+            CalView {
+                active: self.calibrating,
+                per_tine: self.per_tine,
+                selected: self.selected,
+            },
         );
         if !self.calibrating {
-            stage::draw_missing(&self.ctx, self.missing, self.song.keys);
+            stage::draw_missing(&self.ctx, self.missing, self.cal.keys);
         }
         ended
     }
+}
+
+fn missing_notes(song: &Song, keys: u8) -> usize {
+    song.notes
+        .iter()
+        .filter(|n| tine_index(keys, n.pitch).is_none())
+        .count()
 }
 
 fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared, prefs: Prefs) {
@@ -208,19 +316,20 @@ fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared, prefs: Prefs) {
     let r = parent.get_bounding_client_rect();
     let (w, h) = (r.width(), r.height());
 
+    // Panggung bisa terukur 0 px (belum ditata): jangan jepit atau simpan, tunda sampai ada ukuran.
+    let measured = w >= 1.0 && h >= 1.0;
     let saved = storage::load::<Calibration>(&cal_key(song.keys)).filter(|c| c.keys == song.keys);
     let had_saved = saved.is_some();
     let mut cal = saved.unwrap_or_else(|| Calibration::default_for(w, h, song.keys));
-    cal.clamp(w, h);
-    if !had_saved && w >= 1.0 && h >= 1.0 {
-        storage::save(&cal_key(cal.keys), &cal);
+    if measured {
+        cal.clamp(w, h);
+        if !had_saved {
+            storage::save(&cal_key(cal.keys), &cal);
+        }
     }
+    let deferred_init = !measured && !had_saved;
 
-    let missing = song
-        .notes
-        .iter()
-        .filter(|n| tine_index(song.keys, n.pitch).is_none())
-        .count();
+    let missing = missing_notes(&song, cal.keys);
     let lead = cal.hit_y(h) / cal.ppb + 0.5;
     let song_len = song.len_beats();
     let mut player = Player::new(lead);
@@ -241,6 +350,10 @@ fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared, prefs: Prefs) {
         len: song_len,
         sound: prefs.sound,
         calibrating: false,
+        per_tine: false,
+        selected: None,
+        drag: None,
+        deferred_init,
         observer: None,
     };
     *shared.borrow_mut() = Some(rt);
@@ -274,7 +387,7 @@ fn start_loop(shared: Shared, alive: Arc<AtomicBool>, ui: Ui) {
         }
         let mut ended = false;
         if let Some(rt) = shared.borrow_mut().as_mut() {
-            rt.calibrating = ui.calibrating.get_untracked();
+            rt.sync_ui(ui);
             ended = rt.frame(now, ui.playing.get_untracked());
             let pct = speed_to_pct(rt.player.speed);
             if ui.speed_pct.get_untracked() != pct {
@@ -359,6 +472,8 @@ fn PracticeView(song: Song) -> impl IntoView {
         speed_pct: RwSignal::new(prefs.speed_pct),
         progress: RwSignal::new(0.0),
         calibrating: RwSignal::new(false),
+        per_tine: RwSignal::new(false),
+        selected: RwSignal::new(None),
     };
     let playing = ui.playing;
     let speed_pct = ui.speed_pct;
@@ -375,6 +490,7 @@ fn PracticeView(song: Song) -> impl IntoView {
     let shared: Shared = Rc::new(RefCell::new(None));
     let alive = Arc::new(AtomicBool::new(true));
     let title = song.title.clone();
+    let song_keys = song.keys;
     let len = song.len_beats();
 
     {
@@ -398,13 +514,33 @@ fn PracticeView(song: Song) -> impl IntoView {
             let Ok(ev) = ev.dyn_into::<KeyboardEvent>() else {
                 return;
             };
-            if ev.ctrl_key() || ev.alt_key() || ev.meta_key() || ev.repeat() {
+            if ev.ctrl_key() || ev.alt_key() || ev.meta_key() {
                 return;
             }
             if let Some(t) = ev.target().and_then(|t| t.dyn_into::<Element>().ok())
                 && (controls::ignores_key_target(&t.tag_name())
                     || t.get_attribute("role").as_deref() == Some("button"))
             {
+                return;
+            }
+            // Saat kalibrasi pedal tidak dipakai; panah menggeser jalur terpilih (boleh berulang).
+            if ui.calibrating.get_untracked() {
+                let dir = match ev.key().as_str() {
+                    "ArrowLeft" => -1,
+                    "ArrowRight" => 1,
+                    _ => return,
+                };
+                if ui.per_tine.get_untracked() {
+                    ev.prevent_default();
+                    with_rt(&shared, |rt| {
+                        if let Some(i) = rt.selected {
+                            rt.edit_cal(|c, _, _| calib_ops::nudge_tine(c, i, dir));
+                        }
+                    });
+                }
+                return;
+            }
+            if ev.repeat() {
                 return;
             }
             let Some(action) = controls::key_action(&ev.key()) else {
@@ -533,7 +669,13 @@ fn PracticeView(song: Song) -> impl IntoView {
     };
 
     let on_calibrate = move |_| {
-        ui.calibrating.update(|c| *c = !*c);
+        let on = !ui.calibrating.get_untracked();
+        if on {
+            playing.set(false);
+        } else {
+            ui.per_tine.set(false);
+        }
+        ui.calibrating.set(on);
         blur_active();
     };
 
@@ -589,6 +731,9 @@ fn PracticeView(song: Song) -> impl IntoView {
     let on_seek = {
         let shared = shared.clone();
         move |ev: PointerEvent| {
+            if ui.calibrating.get_untracked() {
+                return;
+            }
             let Some(el) = ev
                 .current_target()
                 .and_then(|t| t.dyn_into::<Element>().ok())
@@ -608,27 +753,68 @@ fn PracticeView(song: Song) -> impl IntoView {
         }
     };
 
+    let pointer_xy = |ev: &PointerEvent, rt: &Rt| {
+        let r = rt.canvas.get_bounding_client_rect();
+        (
+            f64::from(ev.client_x()) - r.left(),
+            f64::from(ev.client_y()) - r.top(),
+        )
+    };
+
     let on_down = {
         let shared = shared.clone();
         move |ev: PointerEvent| {
-            let mut guard = shared.borrow_mut();
-            let Some(rt) = guard.as_mut() else { return };
-            rt.ensure_audio();
-            if rt.player.release() {
-                playing.set(true);
-                return;
+            let picked;
+            {
+                let mut guard = shared.borrow_mut();
+                let Some(rt) = guard.as_mut() else { return };
+                rt.sync_ui(ui);
+                let (x, y) = pointer_xy(&ev, rt);
+                if rt.calibrating {
+                    // saat kalibrasi: geser/ubah lebar atau pilih jalur, tanpa petik
+                    picked = rt.calib_down(x, y);
+                    if rt.drag.is_some()
+                        && let Some(t) = ev.target().and_then(|t| t.dyn_into::<Element>().ok())
+                    {
+                        let _ = t.set_pointer_capture(ev.pointer_id());
+                    }
+                } else {
+                    rt.ensure_audio();
+                    if rt.player.release() {
+                        playing.set(true);
+                        return;
+                    }
+                    if let Some(lane) = rt.cal.lane_at(x, rt.w) {
+                        rt.pluck_lane(lane);
+                    }
+                    return;
+                }
             }
-            let x = f64::from(ev.client_x()) - rt.canvas.get_bounding_client_rect().left();
-            if let Some(lane) = rt.cal.lane_at(x, rt.w) {
-                rt.pluck_lane(lane);
+            if picked.is_some() {
+                ui.selected.set(picked);
             }
+        }
+    };
+
+    let on_move = {
+        let shared = shared.clone();
+        move |ev: PointerEvent| {
+            with_rt(&shared, |rt| {
+                if rt.drag.is_some() {
+                    let (x, y) = pointer_xy(&ev, rt);
+                    rt.calib_move(x, y);
+                }
+            });
         }
     };
 
     let on_up = {
         let shared = shared.clone();
         move |_: PointerEvent| {
-            with_rt(&shared, |rt| rt.ensure_audio());
+            with_rt(&shared, |rt| {
+                rt.calib_up();
+                rt.ensure_audio();
+            });
         }
     };
 
@@ -704,14 +890,27 @@ fn PracticeView(song: Song) -> impl IntoView {
                     </label>
                 </div>
             </div>
-            <div class="progress" on:pointerdown=on_seek>
+            <div class="progress" class:off=move || ui.calibrating.get() on:pointerdown=on_seek>
                 <div class="track">
                     <div class="band" style=band_style></div>
                     <div class="fill" style=move || format!("width:{:.3}%", ui.progress.get() * 100.0)></div>
                 </div>
             </div>
             <div class="stage">
-                <canvas node_ref=canvas_ref on:pointerdown=on_down on:pointerup=on_up></canvas>
+                <canvas
+                    node_ref=canvas_ref
+                    on:pointerdown=on_down
+                    on:pointermove=on_move
+                    on:pointerup=on_up.clone()
+                    on:pointercancel=on_up
+                ></canvas>
+                <CalibPanel
+                    shared=shared.clone()
+                    open=ui.calibrating
+                    per_tine=ui.per_tine
+                    selected=ui.selected
+                    song_keys=song_keys
+                />
                 <button
                     class="btn small show-bar"
                     class:hidden=move || !bar_hidden.get()

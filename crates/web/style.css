@@ -54,3 +54,29 @@ a { color: inherit; text-decoration: none; }
 .progress .band { position: absolute; top: -3px; bottom: -3px; background: rgba(120,200,255,.45);
   border-left: 2px solid #8fd3ff; border-right: 2px solid #8fd3ff; z-index: 1; }
 .show-bar { position: absolute; top: 8px; right: 8px; z-index: 2; opacity: .9; }
+
+/* panel kalibrasi */
+.progress.off { visibility: hidden; }
+.calp { position: absolute; top: 8px; right: 8px; z-index: 3; width: min(330px, calc(100% - 16px));
+  max-height: calc(100% - 16px); overflow: auto; background: rgba(7,11,51,.93); border: 1px solid var(--btn-border);
+  border-radius: 14px; padding: 10px 14px; }
+.calp h2 { font-size: 18px; margin: 0; }
+.calp p { margin: 0 0 8px; font-size: 13px; color: #c7cdf5; }
+.calp .note { color: var(--accent); }
+.calp .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+.calp.min .body { display: none; }
+.calp .row { display: flex; align-items: center; gap: 6px; margin: 6px 0; flex-wrap: wrap; }
+.calp .row > span { width: 104px; font-weight: 700; font-size: 14px; }
+.calp .row > span.sel { width: auto; flex: 1 1 100%; color: var(--accent); }
+.calp .row input[type=range] { flex: 1; min-width: 100px; height: 36px; accent-color: var(--accent); }
+.calp .row input[type=number], .calp .row select { min-height: 40px; width: 90px; padding: 0 8px; font: inherit;
+  border-radius: 10px; border: 1px solid var(--btn-border); background: var(--btn); color: var(--ink); }
+.calp .row select { width: auto; }
+.calp .btn.on { background: var(--accent); color: var(--bar); }
+.calp .nudge { user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+.calp details { margin: 8px 0; border-top: 1px solid #26318f; padding-top: 6px; }
+.calp summary { cursor: pointer; font-weight: 800; min-height: 32px; }
+.calp .acts { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+.calcard { position: absolute; left: 12px; top: 12px; z-index: 1; border: 2px dashed var(--accent);
+  border-radius: 8px; background: rgba(255,210,63,.13); display: grid; place-items: center; font-weight: 800;
+  color: var(--accent); text-align: center; pointer-events: none; font-size: 12px; }
