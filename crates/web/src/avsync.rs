@@ -120,6 +120,7 @@ mod tests {
         AudioTrack {
             kind,
             file: "x.mp3".into(),
+            semitones: 0,
         }
     }
 

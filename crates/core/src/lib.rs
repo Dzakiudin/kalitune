@@ -4,5 +4,8 @@ pub mod player;
 pub mod presets;
 pub mod song;
 pub mod tab;
+pub mod transpose;
 
-pub use song::{AudioKind, AudioTrack, FORMAT, Note, NoteFlags, Song, SongError, SongSummary};
+pub use song::{
+    AudioKind, AudioTrack, FORMAT, Note, NoteFlags, Section, Song, SongError, SongSummary,
+};

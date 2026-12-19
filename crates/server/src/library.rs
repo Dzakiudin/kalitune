@@ -310,7 +310,11 @@ impl Library {
             let _ = fs::remove_file(dir.join(&old.file));
         }
         song.audio.retain(|t| t.kind != kind);
-        song.audio.push(AudioTrack { kind, file });
+        song.audio.push(AudioTrack {
+            kind,
+            file,
+            semitones: 0,
+        });
         self.write_song(&song)?;
         Ok(song)
     }

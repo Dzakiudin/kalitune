@@ -38,6 +38,16 @@ pub enum AudioKind {
 pub struct AudioTrack {
     pub kind: AudioKind,
     pub file: String,
+    /// Pergeseran nada audio dalam semitone (-12..=12); 0 = asli.
+    #[serde(default)]
+    pub semitones: i8,
+}
+
+/// Penanda bagian lagu (mis. "Reff") pada posisi ketukan tertentu.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Section {
+    pub beat: f64,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,6 +61,11 @@ pub struct Song {
     pub keys: u8,
     pub notes: Vec<Note>,
     pub audio: Vec<AudioTrack>,
+    /// Revisi lagu; naik tiap simpan (pencegah tabrakan simpan).
+    #[serde(default)]
+    pub rev: u64,
+    #[serde(default)]
+    pub sections: Vec<Section>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +99,8 @@ impl Song {
             keys,
             notes: Vec::new(),
             audio: Vec::new(),
+            rev: 0,
+            sections: Vec::new(),
         }
     }
 
@@ -229,6 +246,7 @@ mod tests {
         s.audio.push(AudioTrack {
             kind: AudioKind::Backing,
             file: "a.mp3".into(),
+            semitones: 0,
         });
         let sum = SongSummary::from(&s);
         assert_eq!((sum.notes, sum.has_audio, sum.keys), (1, true, 10));

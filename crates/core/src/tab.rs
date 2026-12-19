@@ -123,7 +123,14 @@ fn fmt_num(x: f64) -> String {
     format!("{}", (x * 1e9).round() / 1e9)
 }
 
+/// Jeda lebih panjang dari ini ditulis sebagai satu token `-:<n>`.
+const MAX_DASH_REST: f64 = 8.0;
+
 fn push_rests(out: &mut Vec<String>, gap: f64) {
+    if gap > MAX_DASH_REST {
+        out.push(format!("-:{}", fmt_num(gap)));
+        return;
+    }
     let whole = (gap + EPS).floor();
     for _ in 0..whole as usize {
         out.push("-".to_string());
