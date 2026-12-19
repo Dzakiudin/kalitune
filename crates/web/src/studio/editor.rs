@@ -14,7 +14,7 @@ use kalitune_core::{
 };
 use leptos::{html, prelude::*, task::spawn_local};
 use leptos_router::hooks::{use_navigate, use_params_map, use_query_map};
-use wasm_bindgen::{JsCast, closure::Closure};
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     AddEventListenerOptions, AudioBuffer, AudioContext, BeforeUnloadEvent,
@@ -42,6 +42,9 @@ const DEFAULT_GRID: f64 = 0.25;
 /// Jumlah ember gelombang audio per detik (maks 200.000 ember per lagu).
 const WAVEFORM_BUCKETS_PER_SEC: f64 = 200.0;
 const MAX_WAVEFORM_BUCKETS: usize = 200_000;
+
+/// Kunci penanda pada `history.state` untuk entri sentinel penjaga navigasi Back saat `dirty`.
+const DIRTY_SENTINEL_KEY: &str = "__kalitune_dirty_guard";
 
 /// Pilihan grid ketukan yang tersedia di bilah atas.
 const GRID_OPTIONS: &[(&str, &str)] = &[
@@ -599,6 +602,57 @@ fn start_waveform_load(shared: &SharedRt) {
     });
 }
 
+/// Penjaga RAII untuk memastikan `AudioContext::close()` dipanggil di setiap jalur keluar.
+struct CloseAudioCtx(AudioContext);
+
+impl Drop for CloseAudioCtx {
+    fn drop(&mut self) {
+        let _ = self.0.close();
+    }
+}
+
+fn current_relative_url() -> String {
+    let Some(loc) = web_sys::window().map(|w| w.location()) else {
+        return String::new();
+    };
+    let path = loc.pathname().unwrap_or_default();
+    let search = loc.search().unwrap_or_default();
+    let hash = loc.hash().unwrap_or_default();
+    format!("{path}{search}{hash}")
+}
+
+fn push_dirty_sentinel() -> bool {
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    let Ok(history) = win.history() else {
+        return false;
+    };
+    let state = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&state, &DIRTY_SENTINEL_KEY.into(), &JsValue::TRUE);
+    let url = current_relative_url();
+    history.push_state_with_url(&state, "", Some(&url)).is_ok()
+}
+
+fn cancel_active_drag(shared: &SharedRt, canvas_ref: &NodeRef<html::Canvas>, ui: EditorUi) {
+    let canvas = canvas_ref.get();
+    {
+        let mut rt = shared.borrow_mut();
+        let Some(drag) = rt.drag.take() else {
+            return;
+        };
+        if let Some(c) = canvas.as_ref() {
+            let _ = c.release_pointer_capture(drag.pointer_id());
+        }
+        if let DragState::Marquee { initial_sel, .. } = drag {
+            rt.doc.sel = initial_sel;
+        }
+        rt.set_cursor("default");
+        sync_ui(&rt, ui);
+    }
+    schedule_draw(shared);
+}
+
 async fn fetch_and_decode_peaks(url: &str) -> Result<(Vec<(f32, f32)>, f64), String> {
     let resp = Request::get(url)
         .send()
@@ -616,12 +670,13 @@ async fn fetch_and_decode_peaks(url: &str) -> Result<(Vec<(f32, f32)>, f64), Str
     }
 
     let arr = js_sys::Uint8Array::from(bytes.as_slice());
-    let ctx = AudioContext::new().map_err(|e| format!("AudioContext gagal: {e:?}"))?;
+    let ctx = CloseAudioCtx(AudioContext::new().map_err(|e| format!("AudioContext gagal: {e:?}"))?);
     let promise = ctx
+        .0
         .decode_audio_data(&arr.buffer())
         .map_err(|e| format!("decode_audio_data gagal: {e:?}"))?;
     let val = JsFuture::from(promise).await;
-    let _ = ctx.close();
+    drop(ctx);
 
     let buf: AudioBuffer = val
         .map_err(|e| format!("dekode audio gagal: {e:?}"))?
@@ -778,6 +833,9 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
     let banner = RwSignal::new(Option::<EditorBanner>::None);
     let show_empty_notice = RwSignal::new(empty_tab_initial);
     let confirm_leave = RwSignal::new(false);
+    let sentinel_pushed = RwSignal::new(false);
+    let leaving_confirmed = RwSignal::new(false);
+    let leave_via_back = RwSignal::new(false);
 
     let shared: SharedRt = Rc::new(RefCell::new(EditorRt::new(song)));
     {
@@ -877,21 +935,59 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
         });
     }
 
+    // Dorong satu entri sentinel ke history saat dokumen pertama kali menjadi dirty
+    // agar tombol Back browser bisa dicegat sebelum meninggalkan editor.
+    Effect::new(move |_| {
+        if ui.dirty.get()
+            && !sentinel_pushed.get_untracked()
+            && !leaving_confirmed.get_untracked()
+            && push_dirty_sentinel()
+        {
+            sentinel_pushed.set(true);
+        }
+    });
+
     // `beforeunload` aktif hanya saat ada perubahan belum disimpan.
     if let Some(win) = web_sys::window() {
-        let target: EventTarget = win.into();
+        let target: EventTarget = win.clone().into();
         let before_unload = WindowListener::add(target, "beforeunload", move |ev: Event| {
             if ui.dirty.get_untracked() {
                 ev.prevent_default();
                 if let Ok(bue) = ev.dyn_into::<BeforeUnloadEvent>() {
-                    bue.set_return_value("");
+                    bue.set_return_value("Perubahan belum disimpan");
                 }
             }
         });
         let _keep_bu = StoredValue::new_local(before_unload);
+
+        // Cegat tombol Back browser (`popstate`) saat ada perubahan belum disimpan.
+        let pop_target: EventTarget = win.into();
+        let pop_listener = WindowListener::add(pop_target, "popstate", move |_ev: Event| {
+            if leaving_confirmed.get_untracked() {
+                return;
+            }
+            if ui.dirty.get_untracked() {
+                // Sentinel baru saja di-pop (URL tetap sama); dorong lagi agar tetap tertahan di editor.
+                let pushed = push_dirty_sentinel();
+                sentinel_pushed.set(pushed);
+                leave_via_back.set(true);
+                confirm_leave.set(true);
+            } else if sentinel_pushed.get_untracked() {
+                // Dokumen sudah bersih (mis. sesudah Simpan/Muat ulang); lewati sentinel agar Back langsung keluar.
+                sentinel_pushed.set(false);
+                if let Some(hist) = web_sys::window().and_then(|w| w.history().ok()) {
+                    let _ = hist.back();
+                }
+            }
+        });
+        let _keep_pop = StoredValue::new_local(pop_listener);
     }
 
-    // Listener keyboard global (diabaikan saat fokus berada di input/textarea/select).
+    // Listener keyboard global:
+    // - Tidak aktif saat modal terbuka.
+    // - Saat seretan/kotak seleksi aktif: Escape membatalkan seretan, tombol edit lain diabaikan.
+    // - Ctrl+S selalu diproses (termasuk di dalam input judul/artis) agar dialog "Save page" browser dicegah.
+    // - Pintasan lain diabaikan saat fokus berada di input/textarea/select.
     if let Some(win) = web_sys::window() {
         let sh_key = Rc::clone(&shared);
         let target: EventTarget = win.into();
@@ -899,12 +995,17 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
             let Ok(kev) = ev.dyn_into::<KeyboardEvent>() else {
                 return;
             };
-            if kev.alt_key() {
+            if confirm_leave.get_untracked() {
                 return;
             }
-            if let Some(el) = kev.target().and_then(|t| t.dyn_into::<Element>().ok())
-                && ignores_editor_key_target(&el.tag_name())
-            {
+            if sh_key.borrow().drag.is_some() {
+                if kev.key() == "Escape" {
+                    kev.prevent_default();
+                    cancel_active_drag(&sh_key, &canvas_ref, ui);
+                }
+                return;
+            }
+            if kev.alt_key() {
                 return;
             }
             let Some(action) = editor_key(
@@ -914,17 +1015,25 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
             ) else {
                 return;
             };
+            if action == EdKey::Save {
+                kev.prevent_default();
+                if ui.dirty.get_untracked() && !saving.get_untracked() {
+                    let sh = Rc::clone(&sh_key);
+                    spawn_local(async move {
+                        let _ = save_song_now(sh, ui, saving, banner).await;
+                    });
+                }
+                return;
+            }
+            if let Some(el) = kev.target().and_then(|t| t.dyn_into::<Element>().ok())
+                && ignores_editor_key_target(&el.tag_name())
+            {
+                return;
+            }
             kev.prevent_default();
 
             match action {
-                EdKey::Save => {
-                    if ui.dirty.get_untracked() && !saving.get_untracked() {
-                        let sh = Rc::clone(&sh_key);
-                        spawn_local(async move {
-                            let _ = save_song_now(sh, ui, saving, banner).await;
-                        });
-                    }
-                }
+                EdKey::Save => unreachable!(),
                 EdKey::PlayPause => {
                     // Task 8: pemutaran Studio (Spasi)
                 }
@@ -1357,15 +1466,22 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
         let f = finish_drag.clone();
         move |ev: PointerEvent| f(ev, true)
     };
-    let on_pointer_cancel = move |ev: PointerEvent| finish_drag(ev, false);
+    let on_pointer_cancel = {
+        let f = finish_drag.clone();
+        move |ev: PointerEvent| f(ev, false)
+    };
+    let on_lost_pointer_capture = move |ev: PointerEvent| finish_drag(ev, false);
 
     // Aksi bilah atas
     let on_back = {
         let nav = navigate.clone();
         move |_| {
             if ui.dirty.get_untracked() {
+                leave_via_back.set(false);
                 confirm_leave.set(true);
             } else {
+                leaving_confirmed.set(true);
+                sentinel_pushed.set(false);
                 nav("/studio", Default::default());
             }
         }
@@ -1374,9 +1490,22 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
     let on_confirm_leave = {
         let nav = navigate.clone();
         move |_| {
+            leaving_confirmed.set(true);
+            let via_back = leave_via_back.get_untracked();
+            let had_sentinel = sentinel_pushed.get_untracked();
+            sentinel_pushed.set(false);
+            leave_via_back.set(false);
             confirm_leave.set(false);
             ui.dirty.set(false);
-            nav("/studio", Default::default());
+            if via_back
+                && had_sentinel
+                && let Some(hist) = web_sys::window().and_then(|w| w.history().ok())
+                && hist.length().unwrap_or(0) > 2
+            {
+                let _ = hist.go_with_delta(-2);
+            } else {
+                nav("/studio", Default::default());
+            }
         }
     };
 
@@ -1732,6 +1861,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                     on:pointermove=on_pointer_move
                     on:pointerup=on_pointer_up
                     on:pointercancel=on_pointer_cancel
+                    on:lostpointercapture=on_lost_pointer_capture
                 />
             </div>
 
@@ -1785,7 +1915,10 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                             <button
                                 type="button"
                                 class="btn small"
-                                on:click=move |_| confirm_leave.set(false)
+                                on:click=move |_| {
+                                    confirm_leave.set(false);
+                                    leave_via_back.set(false);
+                                }
                             >"Batal"</button>
                             <button
                                 type="button"

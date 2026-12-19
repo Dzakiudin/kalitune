@@ -23,7 +23,7 @@ web-sys = { version = "0.3", features = [
     "AudioBuffer", "AudioContext", "AudioContextState", "AudioDestinationNode",
     "AudioNode", "AudioParam", "BaseAudioContext",
     "GainNode", "OscillatorNode", "OscillatorType",
-    "HtmlMediaElement", "HtmlAudioElement", "HtmlVideoElement", "Location", "CssStyleDeclaration",
+    "HtmlMediaElement", "HtmlAudioElement", "HtmlVideoElement", "Location", "History", "CssStyleDeclaration",
     "HtmlCollection", "Node",
     "File", "FileList", "Blob", "DragEvent", "DataTransfer",
     "HtmlInputElement", "HtmlTextAreaElement", "HtmlSelectElement", "SubmitEvent",
