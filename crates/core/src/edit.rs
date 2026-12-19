@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use crate::layout::{layout, tine_index};
-use crate::song::{Note, NoteFlags, Song};
+use crate::song::{AudioTrack, Note, NoteFlags, Song};
 use crate::transpose::{TransposeResult, quantize, transpose};
 
 /// Jumlah langkah undo maksimal yang disimpan.
@@ -67,10 +67,25 @@ impl Doc {
         !self.redo.is_empty()
     }
 
+    /// Perbarui state milik server (`rev` dan `audio`) pada lagu aktif dan semua snapshot undo/redo.
+    pub fn set_server_state(&mut self, rev: u64, audio: Vec<AudioTrack>) {
+        self.song.rev = rev;
+        self.song.audio = audio.clone();
+        for snap in &mut self.undo {
+            snap.song.rev = rev;
+            snap.song.audio = audio.clone();
+        }
+        for snap in &mut self.redo {
+            snap.song.rev = rev;
+            snap.song.audio = audio.clone();
+        }
+    }
+
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo.pop_back() else {
+        let Some(mut prev) = self.undo.pop_back() else {
             return false;
         };
+        prev.song.rev = self.song.rev;
         let cur = Snap {
             song: std::mem::replace(&mut self.song, prev.song),
             sel: std::mem::replace(&mut self.sel, prev.sel),
@@ -81,9 +96,10 @@ impl Doc {
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo.pop() else {
+        let Some(mut next) = self.redo.pop() else {
             return false;
         };
+        next.song.rev = self.song.rev;
         let cur = Snap {
             song: std::mem::replace(&mut self.song, next.song),
             sel: std::mem::replace(&mut self.sel, next.sel),
@@ -185,28 +201,66 @@ impl Doc {
     }
 
     /// Geser not terpilih sebesar `d_beat` ketukan dan `d_lane` baris bilah.
+    /// Delta dijepit untuk seluruh seleksi agar jarak antar not dan bentuk akor tetap terjaga.
     pub fn move_sel(&mut self, d_beat: f64, d_lane: i32) {
         if self.sel.is_empty() || !d_beat.is_finite() || (d_beat == 0.0 && d_lane == 0) {
             return;
         }
-        let lane_pitches = lanes(self.song.keys);
-        let updates: Vec<(usize, f64, u8)> = self
+        let selected: Vec<usize> = self
             .sel
             .iter()
-            .filter_map(|&idx| {
-                let n = self.song.notes.get(idx)?;
-                let new_beat = (n.beat + d_beat).max(0.0);
-                let new_pitch = if d_lane != 0 && !lane_pitches.is_empty() {
-                    let cur = lane_pitches
+            .copied()
+            .filter(|&i| i < self.song.notes.len())
+            .collect();
+        if selected.is_empty() {
+            return;
+        }
+
+        let min_beat = selected
+            .iter()
+            .map(|&i| self.song.notes[i].beat)
+            .fold(f64::INFINITY, f64::min);
+        let clamped_d_beat = if d_beat < 0.0 {
+            d_beat.max(-min_beat)
+        } else {
+            d_beat
+        };
+
+        let lane_pitches = lanes(self.song.keys);
+        let mut sel_lanes: Vec<usize> = Vec::new();
+        let clamped_d_lane: isize = if d_lane != 0 && !lane_pitches.is_empty() {
+            sel_lanes = selected
+                .iter()
+                .map(|&i| {
+                    let pitch = self.song.notes[i].pitch;
+                    lane_pitches
                         .iter()
                         .enumerate()
-                        .min_by_key(|&(_, &p)| ((i32::from(p) - i32::from(n.pitch)).abs(), p))
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
-                    let target = (cur as isize)
-                        .saturating_add(d_lane as isize)
-                        .clamp(0, (lane_pitches.len() - 1) as isize)
-                        as usize;
+                        .min_by_key(|&(_, &p)| ((i32::from(p) - i32::from(pitch)).abs(), p))
+                        .map(|(l, _)| l)
+                        .unwrap_or(0)
+                })
+                .collect();
+            let min_lane = sel_lanes.iter().copied().min().unwrap_or(0) as isize;
+            let max_lane = sel_lanes.iter().copied().max().unwrap_or(0) as isize;
+            let max_idx = (lane_pitches.len() - 1) as isize;
+            (d_lane as isize).clamp(-min_lane, max_idx - max_lane)
+        } else {
+            0
+        };
+
+        if clamped_d_beat == 0.0 && clamped_d_lane == 0 {
+            return;
+        }
+
+        let updates: Vec<(usize, f64, u8)> = selected
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &idx)| {
+                let n = &self.song.notes[idx];
+                let new_beat = (n.beat + clamped_d_beat).max(0.0);
+                let new_pitch = if clamped_d_lane != 0 {
+                    let target = (sel_lanes[pos] as isize + clamped_d_lane) as usize;
                     lane_pitches[target]
                 } else {
                     n.pitch
@@ -227,7 +281,7 @@ impl Doc {
         self.sort_preserving_sel();
     }
 
-    /// Ubah panjang not terpilih sebesar `d_dur`, dengan panjang minimal `grid`.
+    /// Ubah panjang not terpilih sebesar `d_dur`, dengan panjang minimal `grid` (tidak memperbesar saat mengecilkan).
     pub fn resize_sel(&mut self, d_dur: f64, grid: f64) {
         if self.sel.is_empty() || !d_dur.is_finite() || d_dur == 0.0 {
             return;
@@ -242,7 +296,11 @@ impl Doc {
             .iter()
             .filter_map(|&idx| {
                 let n = self.song.notes.get(idx)?;
-                let new_dur = (n.dur + d_dur).max(min_dur);
+                let new_dur = if d_dur < 0.0 {
+                    (n.dur + d_dur).max(min_dur.min(n.dur))
+                } else {
+                    (n.dur + d_dur).max(min_dur)
+                };
                 (new_dur != n.dur).then_some((idx, new_dur))
             })
             .collect();
@@ -344,9 +402,18 @@ impl Doc {
     }
 
     /// Ubah metadata lagu (judul, artis, bpm, offset, bagian) sambil mencatat ke undo.
+    /// Tidak mendorong undo jika lagu tidak berubah; mengurutkan not dan membuang seleksi di luar rentang.
     pub fn set_meta(&mut self, f: impl FnOnce(&mut Song)) {
+        let mut next = self.song.clone();
+        f(&mut next);
+        let mut cmp = next.clone();
+        cmp.sort_notes();
+        if cmp == self.song {
+            return;
+        }
         self.push_undo();
-        f(&mut self.song);
+        self.song = next;
+        self.sort_preserving_sel();
     }
 
     fn push_undo(&mut self) {
@@ -614,5 +681,145 @@ mod tests {
         assert_eq!(doc.sel, BTreeSet::from([0, 1]));
         doc.clear_sel();
         assert!(doc.sel.is_empty());
+    }
+
+    #[test]
+    fn undo_keeps_rev() {
+        let mut doc = Doc::new(empty_song());
+        doc.add_note(0.0, 60, 1.0);
+        doc.set_server_state(5, vec![]);
+        assert_eq!(doc.song.rev, 5);
+
+        assert!(doc.undo());
+        assert_eq!(doc.song.rev, 5);
+        assert!(doc.redo());
+        assert_eq!(doc.song.rev, 5);
+
+        // Bahkan jika rev diubah langsung di luar undo, undo/redo tetap mempertahankannya.
+        doc.song.rev = 7;
+        assert!(doc.undo());
+        assert_eq!(doc.song.rev, 7);
+    }
+
+    #[test]
+    fn set_server_state_patches_snapshots() {
+        let mut song = empty_song();
+        song.notes = vec![note(0.0, 1.0, 60)];
+        song.audio.push(AudioTrack {
+            kind: AudioKind::Backing,
+            file: "backing.mp3".into(),
+            semitones: 0,
+        });
+        let mut doc = Doc::new(song);
+
+        doc.apply_transpose(3);
+        assert_eq!(doc.song.audio[0].semitones, 3);
+        doc.apply_transpose(2);
+        assert_eq!(doc.song.audio[0].semitones, 5);
+        assert!(doc.undo());
+        assert_eq!(doc.song.audio[0].semitones, 3);
+
+        // Server mengembalikan audio dengan semitones = 0 (mis. ffmpeg gagal).
+        doc.set_server_state(
+            2,
+            vec![AudioTrack {
+                kind: AudioKind::Backing,
+                file: "backing.mp3".into(),
+                semitones: 0,
+            }],
+        );
+        assert_eq!(doc.song.rev, 2);
+        assert_eq!(doc.song.audio[0].semitones, 0);
+
+        assert!(doc.undo());
+        assert_eq!(doc.song.rev, 2);
+        assert_eq!(doc.song.audio[0].semitones, 0);
+
+        assert!(doc.redo());
+        assert_eq!(doc.song.rev, 2);
+        assert_eq!(doc.song.audio[0].semitones, 0);
+
+        assert!(doc.redo());
+        assert_eq!(doc.song.rev, 2);
+        assert_eq!(doc.song.audio[0].semitones, 0);
+    }
+
+    #[test]
+    fn group_move_keeps_spacing() {
+        let mut song = empty_song();
+        song.notes = vec![note(0.5, 0.5, 60), note(2.0, 0.5, 64)];
+        let mut doc = Doc::new(song);
+        doc.select_all();
+        doc.move_sel(-1.0, 0);
+        assert_eq!(doc.song.notes[0].beat, 0.0);
+        assert_eq!(doc.song.notes[1].beat, 1.5);
+    }
+
+    #[test]
+    fn group_move_keeps_chord_shape() {
+        let l = lanes(17);
+        let mut song = empty_song();
+        song.notes = vec![
+            note(0.0, 1.0, l[14]),
+            note(0.0, 1.0, l[15]),
+            note(0.0, 1.0, l[16]),
+        ];
+        let mut doc = Doc::new(song);
+        doc.select_all();
+
+        doc.move_sel(0.0, 2);
+        let pitches: Vec<u8> = doc.song.notes.iter().map(|n| n.pitch).collect();
+        assert_eq!(pitches, vec![l[14], l[15], l[16]]);
+        assert!(!doc.dirty());
+
+        doc.move_sel(0.0, -1);
+        let pitches: Vec<u8> = doc.song.notes.iter().map(|n| n.pitch).collect();
+        assert_eq!(pitches, vec![l[13], l[14], l[15]]);
+        assert!(doc.dirty());
+    }
+
+    #[test]
+    fn resize_shrink_never_enlarges() {
+        let mut song = empty_song();
+        song.notes = vec![note(0.0, 0.1, 60), note(1.0, 0.5, 64)];
+        let mut doc = Doc::new(song);
+
+        doc.select(0, false);
+        doc.resize_sel(-0.05, 0.25);
+        assert_eq!(doc.song.notes[0].dur, 0.1);
+        assert!(!doc.dirty());
+
+        doc.select_all();
+        doc.resize_sel(-0.5, 0.25);
+        assert_eq!(doc.song.notes[0].dur, 0.1);
+        assert_eq!(doc.song.notes[1].dur, 0.25);
+        assert!(doc.dirty());
+    }
+
+    #[test]
+    fn set_meta_noop_and_sanitizes_notes_and_sel() {
+        let mut song = empty_song();
+        song.notes = vec![note(0.0, 1.0, 60), note(1.0, 1.0, 64), note(2.0, 1.0, 67)];
+        let mut doc = Doc::new(song);
+        doc.select(0, false);
+        doc.select(2, true);
+
+        // Closure tanpa perubahan tidak mendorong undo dan dokumen tetap bersih.
+        doc.set_meta(|_| {});
+        assert!(!doc.dirty());
+        assert!(!doc.can_undo());
+
+        // Closure yang mengubah not (tidak urut + menyusut) akan mengurutkan not dan membuang seleksi di luar rentang.
+        doc.set_meta(|s| {
+            s.notes.truncate(2);
+            s.notes[0].beat = 5.0;
+        });
+        assert!(doc.dirty());
+        assert!(doc.can_undo());
+        assert_eq!(doc.song.notes.len(), 2);
+        assert_eq!(doc.song.notes[0].beat, 1.0);
+        assert_eq!(doc.song.notes[1].beat, 5.0);
+        // Indeks 2 dibuang karena di luar rentang; not awal (beat 5.0) sekarang di indeks 1.
+        assert_eq!(doc.sel, BTreeSet::from([1]));
     }
 }
