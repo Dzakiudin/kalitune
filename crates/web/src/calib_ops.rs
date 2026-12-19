@@ -72,6 +72,12 @@ pub fn drag_resize(cal: &mut Calibration, start: &Calibration, side: Side, dx: f
     cal.cx = start.cx + (w - start.w) / 2.0 * s;
 }
 
+/// Jaga pusat jajaran tetap dalam layar: |cx| <= stage_w/2 (jalur tak hilang di luar layar).
+pub fn clamp_cx(cal: &mut Calibration, stage_w: f64) {
+    let m = (stage_w / 2.0).max(0.0);
+    cal.cx = cal.cx.clamp(-m, m);
+}
+
 pub fn apply_drag(cal: &mut Calibration, start: &Calibration, grab: Grab, dx: f64, dy: f64, stage_h: f64) {
     match grab {
         Grab::Move => drag_move(cal, start, dx, dy, stage_h),
@@ -239,6 +245,20 @@ mod tests {
         assert!(c.tine_dx.iter().all(|&d| d == 0.0));
         assert_eq!(c.tine_dx.len(), 17);
         assert_eq!((c.w, c.cx), (w, cx));
+    }
+
+    #[test]
+    fn cx_clamped_to_half_stage() {
+        let mut c = base();
+        c.cx = 10_000.0;
+        clamp_cx(&mut c, SW);
+        assert_eq!(c.cx, SW / 2.0);
+        c.cx = -10_000.0;
+        clamp_cx(&mut c, SW);
+        assert_eq!(c.cx, -SW / 2.0);
+        c.cx = 12.0;
+        clamp_cx(&mut c, SW);
+        assert_eq!(c.cx, 12.0);
     }
 
     #[test]

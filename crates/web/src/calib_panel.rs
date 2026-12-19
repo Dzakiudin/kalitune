@@ -34,7 +34,10 @@ fn nudge_btn(label: &'static str, aria: &'static str, act: impl Fn() + Clone + '
     let stop = move || rep.update_value(Repeater::stop);
     let down = {
         let act = act.clone();
-        move |_| {
+        move |ev: web_sys::PointerEvent| {
+            if ev.button() != 0 {
+                return;
+            }
             act();
             rep.update_value(|r| {
                 r.stop();
@@ -117,6 +120,7 @@ pub fn CalibPanel(
     open: RwSignal<bool>,
     per_tine: RwSignal<bool>,
     selected: RwSignal<Option<usize>>,
+    cal_tick: RwSignal<u32>,
     song_keys: u8,
 ) -> impl IntoView {
     let ed = Editor {
@@ -129,6 +133,7 @@ pub fn CalibPanel(
     let mm_msg = RwSignal::new(String::new());
 
     Effect::new(move |_| {
+        cal_tick.track();
         if open.get() {
             ed.sync();
         } else {
@@ -174,14 +179,23 @@ pub fn CalibPanel(
             ed.edit(|c, _, _| c.ppm = v.clamp(2.0, 14.0));
         }
     };
+    // Masukan mm: angka > 0, selain itu tampilan dikembalikan ke nilai tersimpan.
     let on_mm_tot = move |ev| {
-        if let Some(v) = parse(&ev) {
-            ed.edit(|c, _, _| c.mm_tot = v);
+        mm_msg.set(String::new());
+        match parse(&ev).filter(|&v| v > 0.0) {
+            Some(v) => {
+                ed.edit(|c, _, _| c.mm_tot = v);
+            }
+            None => snap.set(snap.get_untracked()),
         }
     };
     let on_mm_tine = move |ev| {
-        if let Some(v) = parse(&ev) {
-            ed.edit(|c, _, _| c.mm_tine = v);
+        mm_msg.set(String::new());
+        match parse(&ev).filter(|&v| v > 0.0) {
+            Some(v) => {
+                ed.edit(|c, _, _| c.mm_tine = v);
+            }
+            None => snap.set(snap.get_untracked()),
         }
     };
     let on_apply = move |_| {
@@ -189,7 +203,7 @@ pub fn CalibPanel(
         mm_msg.set(if ok {
             String::new()
         } else {
-            "Lebar total harus lebih besar dari lebar 1 bilah.".to_string()
+            "Isi lebar total dan lebar 1 bilah dengan angka > 0; lebar total harus lebih besar dari lebar 1 bilah.".to_string()
         });
     };
     let on_reset = move |_| {
@@ -219,7 +233,7 @@ pub fn CalibPanel(
     view! {
         <div
             class="calcard"
-            class:hidden=move || !(open.get() && mm_open.get())
+            class:hidden=move || !(open.get() && mm_open.get() && !mini.get())
             style=move || {
                 let ppm = snap.get().ppm;
                 format!("width:{}px;height:{}px", 85.6 * ppm, 53.98 * ppm)

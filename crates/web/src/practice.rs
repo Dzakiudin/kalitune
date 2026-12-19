@@ -49,6 +49,8 @@ struct Ui {
     per_tine: RwSignal<bool>,
     /// Jalur terpilih di mode per bilah.
     selected: RwSignal<Option<usize>>,
+    /// Dinaikkan tiap kalibrasi berubah dari sisi panggung (seret, panah) agar panel menyegarkan diri.
+    cal_tick: RwSignal<u32>,
 }
 
 /// Seretan kalibrasi yang sedang berjalan: apa yang dipegang, titik awal, dan kalibrasi awal.
@@ -195,6 +197,7 @@ impl Rt {
         f(&mut self.cal, self.w, self.h);
         if self.measured() {
             self.cal.clamp(self.w, self.h);
+            calib_ops::clamp_cx(&mut self.cal, self.w);
             storage::save(&cal_key(self.cal.keys), &self.cal);
         }
         self.cal.clone()
@@ -241,11 +244,15 @@ impl Rt {
         let (grab, dx, dy) = (d.grab, x - d.x, y - d.y);
         let start = d.start.clone();
         calib_ops::apply_drag(&mut self.cal, &start, grab, dx, dy, self.h);
+        if self.measured() {
+            calib_ops::clamp_cx(&mut self.cal, self.w);
+        }
     }
 
     fn calib_up(&mut self) {
         if self.drag.take().is_some() && self.measured() {
             self.cal.clamp(self.w, self.h);
+            calib_ops::clamp_cx(&mut self.cal, self.w);
             storage::save(&cal_key(self.cal.keys), &self.cal);
         }
     }
@@ -474,6 +481,7 @@ fn PracticeView(song: Song) -> impl IntoView {
         calibrating: RwSignal::new(false),
         per_tine: RwSignal::new(false),
         selected: RwSignal::new(None),
+        cal_tick: RwSignal::new(0),
     };
     let playing = ui.playing;
     let speed_pct = ui.speed_pct;
@@ -537,6 +545,7 @@ fn PracticeView(song: Song) -> impl IntoView {
                             rt.edit_cal(|c, _, _| calib_ops::nudge_tine(c, i, dir));
                         }
                     });
+                    ui.cal_tick.update(|t| *t = t.wrapping_add(1));
                 }
                 return;
             }
@@ -597,6 +606,11 @@ fn PracticeView(song: Song) -> impl IntoView {
     let on_play = {
         let shared = shared.clone();
         move |_| {
+            // Saat kalibrasi tombol ini diblokir: kalibrasi memang menjeda lagu dan not tidak boleh
+            // jalan di belakang panel; tutup kalibrasi (Selesai) dulu.
+            if ui.calibrating.get_untracked() {
+                return;
+            }
             with_rt(&shared, |rt| rt.ensure_audio());
             playing.update(|p| *p = !*p);
             blur_active();
@@ -764,6 +778,9 @@ fn PracticeView(song: Song) -> impl IntoView {
     let on_down = {
         let shared = shared.clone();
         move |ev: PointerEvent| {
+            if ev.button() != 0 {
+                return;
+            }
             let picked;
             {
                 let mut guard = shared.borrow_mut();
@@ -811,10 +828,15 @@ fn PracticeView(song: Song) -> impl IntoView {
     let on_up = {
         let shared = shared.clone();
         move |_: PointerEvent| {
-            with_rt(&shared, |rt| {
+            let dragged = with_rt(&shared, |rt| {
+                let d = rt.drag.is_some();
                 rt.calib_up();
                 rt.ensure_audio();
+                d
             });
+            if dragged == Some(true) {
+                ui.cal_tick.update(|t| *t = t.wrapping_add(1));
+            }
         }
     };
 
@@ -841,7 +863,7 @@ fn PracticeView(song: Song) -> impl IntoView {
                 <header class="bar slim">
                     <A href="/" attr:class="btn small">"Kembali"</A>
                     <h1>{title}</h1>
-                    <button class="btn small" on:click=on_play>
+                    <button class="btn small" prop:disabled=move || ui.calibrating.get() on:click=on_play>
                         {move || if playing.get() { "Jeda" } else { "Main" }}
                     </button>
                     <button class="btn small" on:click=on_restart>"Ulang"</button>
@@ -909,6 +931,7 @@ fn PracticeView(song: Song) -> impl IntoView {
                     open=ui.calibrating
                     per_tine=ui.per_tine
                     selected=ui.selected
+                    cal_tick=ui.cal_tick
                     song_keys=song_keys
                 />
                 <button
