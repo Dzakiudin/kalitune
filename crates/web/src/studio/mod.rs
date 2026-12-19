@@ -2,6 +2,13 @@
 //! Logika murni (validasi, tebakan jenis audio, base64 QR, format teks) bebas dari `web-sys`
 //! sehingga bisa diuji langsung di host lewat `cargo test`.
 
+#[allow(dead_code)] // dipakai Task 7
+pub mod timeline;
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)] // dipakai Task 7
+pub mod draw;
+
 use kalitune_core::AudioKind;
 
 use crate::errors::ApiError;
