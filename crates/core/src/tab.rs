@@ -19,7 +19,7 @@ fn is_dot(c: char) -> bool {
 /// Ambil satu token dari `chars[i..]`: `(...)` (opsional diikuti `:dur`) atau deretan non-spasi tanpa `|`.
 fn next_token(chars: &[char], mut i: usize) -> (String, usize) {
     let start = i;
-    if chars[i] == '(' {
+    if chars[i] == '(' && chars[i..].contains(&')') {
         while i < chars.len() && chars[i] != ')' {
             i += 1;
         }
@@ -118,7 +118,7 @@ pub fn parse_tab(src: &str, keys: u8) -> TabParse {
 }
 
 fn fmt_num(x: f64) -> String {
-    format!("{x}")
+    format!("{}", (x * 1e9).round() / 1e9)
 }
 
 fn push_rests(out: &mut Vec<String>, gap: f64) {
@@ -169,7 +169,7 @@ pub fn to_tab(notes: &[Note]) -> (String, usize) {
         if gap > EPS {
             push_rests(&mut out, gap);
         }
-        let mut d = *dur;
+        let mut d = if *dur > EPS { *dur } else { 1.0 };
         if let Some(next) = groups.get(idx + 1) {
             d = d.min(next.0 - beat);
         }
@@ -242,6 +242,38 @@ mod tests {
     fn garbage_no_panic() {
         let p = parse_tab("abc :: ((( 9 ):x", 17);
         assert!(p.notes.is_empty());
+        assert_eq!(p.missing, 0);
+        assert_eq!(p.len_beats, 3.0);
+    }
+
+    #[test]
+    fn unclosed_paren_does_not_collapse() {
+        let p = parse_tab("(1 3 5 2", 17);
+        assert_eq!(pitches(&p), vec![60, 64, 67, 62]);
+        assert_eq!(beats(&p), vec![0.0, 1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn export_float_noise_is_clean() {
+        let mk = |beat| Note {
+            beat,
+            dur: 0.4,
+            pitch: 60,
+            flags: NoteFlags::default(),
+        };
+        let (s, _) = to_tab(&[mk(0.0), mk(0.7), mk(1.1)]);
+        assert_eq!(s, "1:0.4 -:0.3 1:0.4 1:0.4");
+    }
+
+    #[test]
+    fn export_nonpositive_dur_is_one() {
+        let n = Note {
+            beat: 0.0,
+            dur: 0.0,
+            pitch: 60,
+            flags: NoteFlags::default(),
+        };
+        assert_eq!(to_tab(&[n]).0, "1");
     }
 
     #[test]
