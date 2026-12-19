@@ -121,11 +121,36 @@ mod ui {
         transpose::GRIDS,
     };
     use leptos::{html, prelude::*, task::spawn_local};
-    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen::{JsCast, JsValue, closure::Closure};
     use wasm_bindgen_futures::JsFuture;
     use web_sys::{
-        Blob, BlobPropertyBag, Clipboard, Event, HtmlAnchorElement, HtmlInputElement, Url,
+        Blob, BlobPropertyBag, Clipboard, Event, HtmlAnchorElement, HtmlInputElement,
+        KeyboardEvent, Url,
     };
+
+    /// Jeda (ms) setelah ketukan terakhir "Ketuk tempo" sebelum BPM diterapkan sebagai satu langkah undo.
+    const TAP_COMMIT_DELAY_MS: i32 = 2000;
+
+    type TapTimerSlot = Rc<RefCell<Option<(i32, Closure<dyn FnMut()>)>>>;
+
+    /// Penjaga RAII timer `setTimeout` untuk komitmen "Ketuk tempo" agar selalu dibersihkan saat unmount.
+    struct TapTimerGuard(TapTimerSlot);
+
+    impl TapTimerGuard {
+        fn clear(&self) {
+            if let Some((handle, _cb)) = self.0.borrow_mut().take()
+                && let Some(win) = web_sys::window()
+            {
+                win.clear_timeout_with_handle(handle);
+            }
+        }
+    }
+
+    impl Drop for TapTimerGuard {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
 
     use super::{
         format_offset, format_semitones, grid_label, next_section_name, shift_notes, tap_bpm,
@@ -165,7 +190,16 @@ mod ui {
         } else {
             a.click();
         }
-        let _ = Url::revoke_object_url(&url);
+        let url_for_revoke = url.clone();
+        let revoke_cb = Closure::once_into_js(move || {
+            let _ = Url::revoke_object_url(&url_for_revoke);
+        });
+        if win
+            .set_timeout_with_callback_and_timeout_and_arguments_0(revoke_cb.unchecked_ref(), 0)
+            .is_err()
+        {
+            let _ = Url::revoke_object_url(&url);
+        }
         Ok(())
     }
 
@@ -216,6 +250,108 @@ mod ui {
         });
     }
 
+    /// Satu baris penanda bagian yang mempertahankan fokus input saat mengetik
+    /// dan hanya mencatat perubahan ke `Doc` saat `change` / `blur` / `Enter`.
+    #[component]
+    fn SectionRow(
+        idx: usize,
+        beat: f64,
+        initial_name: String,
+        shared_sv: StoredValue<SharedRt, LocalStorage>,
+        ui: EditorUi,
+    ) -> impl IntoView {
+        let local_name = RwSignal::new(initial_name);
+        let editing = RwSignal::new(false);
+
+        Effect::new(move |_| {
+            let canonical = ui
+                .sections
+                .with(|list| list.get(idx).map(|s| s.name.clone()).unwrap_or_default());
+            if !editing.get_untracked() && local_name.get_untracked() != canonical {
+                local_name.set(canonical);
+            }
+        });
+
+        let commit = move || {
+            let val = local_name.get_untracked();
+            let sh = shared_sv.with_value(Rc::clone);
+            let changed = {
+                let mut rt = sh.borrow_mut();
+                let before = rt.doc.song.sections.get(idx).map(|s| s.name.clone());
+                if before.as_deref() == Some(val.as_str()) {
+                    false
+                } else {
+                    rt.doc.set_meta(|s| {
+                        if let Some(target) = s.sections.get_mut(idx) {
+                            target.name = val;
+                        }
+                    });
+                    rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                    sync_ui(&rt, ui);
+                    true
+                }
+            };
+            if changed {
+                schedule_draw(&sh);
+            }
+        };
+
+        view! {
+            <li class="st-sec-item">
+                <button
+                    type="button"
+                    class="st-sec-beat st-num"
+                    title="Lompat ke bagian ini"
+                    on:click=move |_| {
+                        blur_active();
+                        let sh = shared_sv.with_value(Rc::clone);
+                        seek_playhead(&sh, ui, beat);
+                    }
+                >{format!("{beat:.2}")}</button>
+                <input
+                    type="text"
+                    class="st-sec-name"
+                    aria-label=format!("Nama bagian {}", idx + 1)
+                    prop:value=move || local_name.get()
+                    on:focus=move |_| editing.set(true)
+                    on:input=move |ev: Event| local_name.set(event_target_value(&ev))
+                    on:change=move |_| commit()
+                    on:blur=move |_| {
+                        editing.set(false);
+                        commit();
+                    }
+                    on:keydown=move |ev: KeyboardEvent| {
+                        if ev.key() == "Enter" {
+                            ev.prevent_default();
+                            commit();
+                            blur_active();
+                        }
+                    }
+                />
+                <button
+                    type="button"
+                    class="btn small st-btn-danger st-sec-del"
+                    aria-label="Hapus bagian"
+                    on:click=move |_| {
+                        blur_active();
+                        let sh = shared_sv.with_value(Rc::clone);
+                        {
+                            let mut rt = sh.borrow_mut();
+                            rt.doc.set_meta(|s| {
+                                if idx < s.sections.len() {
+                                    s.sections.remove(idx);
+                                }
+                            });
+                            rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                            sync_ui(&rt, ui);
+                        }
+                        schedule_draw(&sh);
+                    }
+                >"Hapus"</button>
+            </li>
+        }
+    }
+
     /// Panel alat kanan di editor Studio (bisa dilipat dari bilah atas).
     #[component]
     pub(in crate::studio) fn ToolsPanel(
@@ -228,43 +364,38 @@ mod ui {
     ) -> impl IntoView {
         // State lokal input tempo & ketuk tempo
         let bpm_input = RwSignal::new(format_bpm(ui.bpm.get_untracked()));
+        let bpm_editing = RwSignal::new(false);
         let tap_times: StoredValue<Rc<RefCell<Vec<f64>>>, LocalStorage> =
             StoredValue::new_local(Rc::new(RefCell::new(Vec::new())));
+        let tap_timer: StoredValue<TapTimerGuard, LocalStorage> =
+            StoredValue::new_local(TapTimerGuard(Rc::new(RefCell::new(None))));
         let tap_status = RwSignal::new(Option::<String>::None);
 
         Effect::new(move |_| {
             let b = ui.bpm.get();
-            let formatted = format_bpm(b);
-            if bpm_input
-                .get_untracked()
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .is_none_or(|cur| (cur - b).abs() > 1e-6)
-            {
-                bpm_input.set(formatted);
+            if !bpm_editing.get_untracked() {
+                bpm_input.set(format_bpm(b));
             }
         });
 
         // State lokal input offset
         let offset_input = RwSignal::new(format_offset(ui.offset_sec.get_untracked()));
+        let offset_editing = RwSignal::new(false);
         Effect::new(move |_| {
             let off = ui.offset_sec.get();
-            let formatted = format_offset(off);
-            if offset_input
-                .get_untracked()
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .is_none_or(|cur| (cur - off).abs() > 1e-6)
-            {
-                offset_input.set(formatted);
+            if !offset_editing.get_untracked() {
+                offset_input.set(format_offset(off));
             }
         });
 
-        // State lokal transposisi
-        let session_transpose = RwSignal::new(0i32);
+        // State lokal pesan langkah transposisi terakhir (dibersihkan saat undo/redo)
         let transpose_msg = RwSignal::new(Option::<String>::None);
+        Effect::new(move |_| {
+            let tick = ui.undo_tick.get();
+            if tick > 0 {
+                transpose_msg.set(None);
+            }
+        });
 
         // State lokal kuantisasi (default 1/8 = 0.125)
         let quant_grid = RwSignal::new("0.125".to_string());
@@ -312,24 +443,16 @@ mod ui {
             }
         };
 
-        let on_bpm_input = {
-            let apply = apply_bpm.clone();
-            move |ev: Event| {
-                let raw = event_target_value(&ev);
-                bpm_input.set(raw.clone());
-                if let Ok(v) = raw.trim().parse::<f64>()
-                    && v.is_finite()
-                    && (20.0..=300.0).contains(&v)
-                {
-                    apply(v);
-                }
-            }
+        let on_bpm_input = move |ev: Event| {
+            tap_timer.with_value(TapTimerGuard::clear);
+            bpm_input.set(event_target_value(&ev));
         };
 
-        let on_bpm_change = {
+        let commit_bpm = {
             let apply = apply_bpm.clone();
-            move |ev: Event| {
-                let raw = event_target_value(&ev);
+            move || {
+                tap_timer.with_value(TapTimerGuard::clear);
+                let raw = bpm_input.get_untracked();
                 if let Ok(v) = raw.trim().parse::<f64>()
                     && v.is_finite()
                 {
@@ -343,12 +466,13 @@ mod ui {
             let apply = apply_bpm.clone();
             move |_| {
                 blur_active();
-                let Some(now) = web_sys::window()
-                    .and_then(|w| w.performance())
-                    .map(|p| p.now())
-                else {
+                let Some(win) = web_sys::window() else {
                     return;
                 };
+                let Some(now) = win.performance().map(|p| p.now()) else {
+                    return;
+                };
+                tap_timer.with_value(TapTimerGuard::clear);
                 let computed = tap_times.with_value(|rc| {
                     let mut v = rc.borrow_mut();
                     v.push(now);
@@ -360,9 +484,29 @@ mod ui {
                 });
                 match computed {
                     Some(bpm) => {
-                        apply(bpm);
-                        bpm_input.set(format_bpm(bpm));
-                        tap_status.set(Some(format!("Terukur: {} BPM", format_bpm(bpm))));
+                        let label = format_bpm(bpm);
+                        bpm_input.set(label.clone());
+                        tap_status.set(Some(format!(
+                            "Terukur: {label} BPM (diterapkan setelah jeda 2 dtk)"
+                        )));
+                        // Terapkan sekali setelah jeda 2 detik agar seluruh rangkaian ketukan jadi 1 langkah undo.
+                        let apply_later = apply.clone();
+                        let slot = tap_timer.with_value(|g| Rc::clone(&g.0));
+                        let slot_clear = Rc::clone(&slot);
+                        let cb = Closure::<dyn FnMut()>::new(move || {
+                            slot_clear.borrow_mut().take();
+                            apply_later(bpm);
+                            bpm_input.set(format_bpm(ui.bpm.get_untracked()));
+                            tap_status.set(Some(format!("Diterapkan: {} BPM", format_bpm(bpm))));
+                        });
+                        if let Ok(handle) = win
+                            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                                cb.as_ref().unchecked_ref(),
+                                TAP_COMMIT_DELAY_MS,
+                            )
+                        {
+                            *slot.borrow_mut() = Some((handle, cb));
+                        }
                     }
                     None => {
                         tap_status.set(Some("Ketuk lagi untuk hitung tempo…".to_string()));
@@ -391,23 +535,14 @@ mod ui {
             }
         };
 
-        let on_offset_input = {
-            let apply = apply_offset.clone();
-            move |ev: Event| {
-                let raw = event_target_value(&ev);
-                offset_input.set(raw.clone());
-                if let Ok(v) = raw.trim().parse::<f64>()
-                    && v.is_finite()
-                {
-                    apply(v);
-                }
-            }
+        let on_offset_input = move |ev: Event| {
+            offset_input.set(event_target_value(&ev));
         };
 
-        let on_offset_change = {
+        let commit_offset = {
             let apply = apply_offset.clone();
-            move |ev: Event| {
-                let raw = event_target_value(&ev);
+            move || {
+                let raw = offset_input.get_untracked();
                 if let Ok(v) = raw.trim().parse::<f64>()
                     && v.is_finite()
                 {
@@ -427,18 +562,17 @@ mod ui {
             }
         };
 
-        // Total semitone untuk ditampilkan di bagian Transposisi:
-        // pakai `semitones` trek audio bila ada, selain itu total lokal sesi.
-        let total_semitones = move || -> i32 {
+        // Total semitone hanya ditampilkan jika lagu memiliki trek audio (diambil langsung dari state `Doc` yang undo-safe).
+        let track_semitones = move || -> Option<i32> {
             let tracks = ui.audio_tracks.get();
             if tracks.is_empty() {
-                session_transpose.get()
+                None
             } else {
                 let chosen = ui.track_choice.get().kind();
                 let track = chosen
                     .and_then(|k| tracks.iter().find(|t| t.kind == k))
                     .or_else(|| tracks.first());
-                track.map_or(0, |t| i32::from(t.semitones))
+                track.map(|t| i32::from(t.semitones))
             }
         };
 
@@ -446,21 +580,18 @@ mod ui {
             let sh = Rc::clone(&shared);
             move |delta: i32| {
                 blur_active();
-                let cur = total_semitones();
-                if (delta < 0 && cur <= -12) || (delta > 0 && cur >= 12) {
+                if let Some(cur) = track_semitones()
+                    && ((delta < 0 && cur <= -12) || (delta > 0 && cur >= 12))
+                {
                     return;
                 }
-                let (snapped, octave_moved, no_audio) = {
+                let (snapped, octave_moved) = {
                     let mut rt = sh.borrow_mut();
                     let res = rt.doc.apply_transpose(delta);
                     rt.edit_gen = rt.edit_gen.wrapping_add(1);
-                    let no_audio = rt.doc.song.audio.is_empty();
                     sync_ui(&rt, ui);
-                    (res.snapped, res.octave_moved, no_audio)
+                    (res.snapped, res.octave_moved)
                 };
-                if no_audio {
-                    session_transpose.update(|v| *v = (*v + delta).clamp(-12, 12));
-                }
                 transpose_msg.set(Some(format!(
                     "{snapped} not digeser ke bilah terdekat, {octave_moved} not dipindah oktaf"
                 )));
@@ -645,11 +776,14 @@ mod ui {
                 spawn_local(async move {
                     match api::upload_audio(&song_id, kind, file).await {
                         Ok(saved) => {
-                            on_audio_replaced(&sh_async, ui, kind, saved);
-                            banner.set(Some(EditorBanner::Ok(format!(
-                                "Iringan {} diperbarui.",
-                                audio_kind_label(kind)
-                            ))));
+                            let needs_shift = on_audio_replaced(&sh_async, ui, kind, saved);
+                            let msg = if needs_shift {
+                                "Nada iringan baru belum digeser; simpan untuk menggesernya."
+                                    .to_string()
+                            } else {
+                                format!("Iringan {} diperbarui.", audio_kind_label(kind))
+                            };
+                            banner.set(Some(EditorBanner::Ok(msg)));
                         }
                         Err(e) => {
                             banner.set(Some(EditorBanner::Err(studio_error_message(&e))));
@@ -662,8 +796,46 @@ mod ui {
 
         let shared_sv = StoredValue::new_local(Rc::clone(&shared));
 
-        let at_min_transpose = move || total_semitones() <= -12;
-        let at_max_transpose = move || total_semitones() >= 12;
+        let at_min_transpose = move || track_semitones().is_some_and(|s| s <= -12);
+        let at_max_transpose = move || track_semitones().is_some_and(|s| s >= 12);
+
+        let on_bpm_change = {
+            let f = commit_bpm.clone();
+            move |_: Event| f()
+        };
+        let on_bpm_blur = {
+            let f = commit_bpm.clone();
+            move |_| {
+                bpm_editing.set(false);
+                f();
+            }
+        };
+        let on_bpm_keydown = move |ev: KeyboardEvent| {
+            if ev.key() == "Enter" {
+                ev.prevent_default();
+                commit_bpm();
+                blur_active();
+            }
+        };
+
+        let on_offset_change = {
+            let f = commit_offset.clone();
+            move |_: Event| f()
+        };
+        let on_offset_blur = {
+            let f = commit_offset.clone();
+            move |_| {
+                offset_editing.set(false);
+                f();
+            }
+        };
+        let on_offset_keydown = move |ev: KeyboardEvent| {
+            if ev.key() == "Enter" {
+                ev.prevent_default();
+                commit_offset();
+                blur_active();
+            }
+        };
 
         view! {
             <aside class="st-ed-tools" class:hidden=move || !open.get() aria-label="Alat lagu">
@@ -681,8 +853,11 @@ mod ui {
                                 max="300"
                                 step="0.1"
                                 prop:value=move || bpm_input.get()
+                                on:focus=move |_| bpm_editing.set(true)
                                 on:input=on_bpm_input
                                 on:change=on_bpm_change
+                                on:blur=on_bpm_blur
+                                on:keydown=on_bpm_keydown
                             />
                         </label>
                         <button
@@ -706,8 +881,11 @@ mod ui {
                             aria-label="Offset audio (detik)"
                             step="0.01"
                             prop:value=move || offset_input.get()
+                            on:focus=move |_| offset_editing.set(true)
                             on:input=on_offset_input
                             on:change=on_offset_change
+                            on:blur=on_offset_blur
+                            on:keydown=on_offset_keydown
                         />
                         <span class="st-tool-unit">"detik"</span>
                     </div>
@@ -742,9 +920,11 @@ mod ui {
                                 move |_| f(-1)
                             }
                         >"−1"</button>
-                        <span class="st-num st-tool-semi" aria-live="polite">
-                            {move || format!("{} st", format_semitones(total_semitones()))}
-                        </span>
+                        {move || track_semitones().map(|s| view! {
+                            <span class="st-num st-tool-semi" aria-live="polite">
+                                {format!("{} st", format_semitones(s))}
+                            </span>
+                        })}
                         <button
                             type="button"
                             class="btn small"
@@ -876,77 +1056,28 @@ mod ui {
                             on:click=on_add_section
                         >"Tambah di playhead"</button>
                     </div>
-                    {move || {
-                        let list = ui.sections.get();
-                        if list.is_empty() {
-                            view! {
-                                <p class="st-tool-note">"Belum ada penanda bagian."</p>
-                            }.into_any()
-                        } else {
-                            view! {
-                                <ul class="st-sec-list">
-                                    {list.into_iter().enumerate().map(|(idx, sec)| {
-                                        let beat = sec.beat;
-                                        view! {
-                                            <li class="st-sec-item">
-                                                <button
-                                                    type="button"
-                                                    class="st-sec-beat st-num"
-                                                    title="Lompat ke bagian ini"
-                                                    on:click=move |_| {
-                                                        blur_active();
-                                                        let sh = shared_sv.with_value(Rc::clone);
-                                                        seek_playhead(&sh, ui, beat);
-                                                    }
-                                                >{format!("{beat:.2}")}</button>
-                                                <input
-                                                    type="text"
-                                                    class="st-sec-name"
-                                                    aria-label=format!("Nama bagian {}", idx + 1)
-                                                    prop:value=sec.name
-                                                    on:input=move |ev: Event| {
-                                                        let val = event_target_value(&ev);
-                                                        let sh = shared_sv.with_value(Rc::clone);
-                                                        {
-                                                            let mut rt = sh.borrow_mut();
-                                                            rt.doc.set_meta(|s| {
-                                                                if let Some(target) = s.sections.get_mut(idx) {
-                                                                    target.name = val;
-                                                                }
-                                                            });
-                                                            rt.edit_gen = rt.edit_gen.wrapping_add(1);
-                                                            sync_ui(&rt, ui);
-                                                        }
-                                                        schedule_draw(&sh);
-                                                    }
-                                                />
-                                                <button
-                                                    type="button"
-                                                    class="btn small st-btn-danger st-sec-del"
-                                                    aria-label="Hapus bagian"
-                                                    on:click=move |_| {
-                                                        blur_active();
-                                                        let sh = shared_sv.with_value(Rc::clone);
-                                                        {
-                                                            let mut rt = sh.borrow_mut();
-                                                            rt.doc.set_meta(|s| {
-                                                                if idx < s.sections.len() {
-                                                                    s.sections.remove(idx);
-                                                                }
-                                                            });
-                                                            rt.edit_gen = rt.edit_gen.wrapping_add(1);
-                                                            sync_ui(&rt, ui);
-                                                        }
-                                                        schedule_draw(&sh);
-                                                    }
-                                                >"Hapus"</button>
-                                            </li>
-                                        }
-                                    }).collect_view()}
-                                </ul>
-                            }.into_any()
-                        }
-                    }}
+                    <Show when=move || ui.sections.with(Vec::is_empty)>
+                        <p class="st-tool-note">"Belum ada penanda bagian."</p>
+                    </Show>
+                    <Show when=move || !ui.sections.with(Vec::is_empty)>
+                        <ul class="st-sec-list">
+                            <For
+                                each=move || ui.sections.get().into_iter().enumerate()
+                                key=|(idx, sec)| (*idx, sec.beat.to_bits())
+                                children=move |(idx, sec)| {
+                                    view! {
+                                        <SectionRow
+                                            idx=idx
+                                            beat=sec.beat
+                                            initial_name=sec.name
+                                            shared_sv=shared_sv
+                                            ui=ui
+                                        />
+                                    }
+                                }
+                            />
+                        </ul>
+                    </Show>
                 </section>
 
                 // 7. Iringan (daftar track Asli / Tanpa vokal)

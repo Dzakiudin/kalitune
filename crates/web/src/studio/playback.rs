@@ -2,7 +2,10 @@
 //! dan gulir otomatis mengikuti playhead. Logika pemilihan trek, gulir, dan deteksi not murni
 //! diuji di host; runtime WebAudio/rAF khusus `wasm32`.
 
-use kalitune_core::song::{AudioKind, AudioTrack, Note};
+use kalitune_core::{
+    player::SYNC_BACK_TOLERANCE_BEATS,
+    song::{AudioKind, AudioTrack, Note},
+};
 
 use super::timeline::View;
 
@@ -100,15 +103,65 @@ pub fn crossed_note_pitches(notes: &[Note], prev_beat: f64, cur_beat: f64) -> Ve
     out
 }
 
+/// Hasil satu langkah kemajuan pemicu not terhadap `last_trigger_beat`.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub struct TriggerStep {
+    /// Posisi kursor pemicu baru setelah langkah ini.
+    pub next_cursor: f64,
+    /// Pitch not yang harus dipetik pada frame ini.
+    pub pitches: Vec<u8>,
+}
+
+/// Tentukan not yang dipetik saat jam bergerak dari `last_trigger_beat` ke `target_beat`.
+///
+/// Meniru `kalitune_core::player::Player::sync_to`:
+/// - Mundur kecil dalam `SYNC_BACK_TOLERANCE_BEATS` (0,1 ketukan): diabaikan (kursor tidak mundur, tidak bunyi ulang).
+/// - Mundur lebih jauh atau lompatan maju > 1,0 ketukan: pindahkan kursor ke `target_beat` tanpa memetik
+///   (mencegah ledakan bunyi setelah tab latar belakang / stall).
+/// - Kemajuan normal `(last_trigger_beat, target_beat]`: petik semua not pada selang tersebut.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn advance_triggers(notes: &[Note], last_trigger_beat: f64, target_beat: f64) -> TriggerStep {
+    if !last_trigger_beat.is_finite() || !target_beat.is_finite() {
+        return TriggerStep {
+            next_cursor: last_trigger_beat,
+            pitches: Vec::new(),
+        };
+    }
+    if target_beat < last_trigger_beat {
+        if last_trigger_beat - target_beat <= SYNC_BACK_TOLERANCE_BEATS {
+            return TriggerStep {
+                next_cursor: last_trigger_beat,
+                pitches: Vec::new(),
+            };
+        }
+        return TriggerStep {
+            next_cursor: target_beat,
+            pitches: Vec::new(),
+        };
+    }
+    if target_beat - last_trigger_beat > 1.0 {
+        return TriggerStep {
+            next_cursor: target_beat,
+            pitches: Vec::new(),
+        };
+    }
+    let pitches = crossed_note_pitches(notes, last_trigger_beat, target_beat);
+    TriggerStep {
+        next_cursor: target_beat,
+        pitches,
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod rt {
     use kalitune_core::{
-        player::{audio_beat, beats_for},
+        player::{SYNC_BACK_TOLERANCE_BEATS, audio_beat, beats_for},
         song::{AudioKind, Song},
     };
     use wasm_bindgen::{JsCast, closure::Closure};
 
-    use super::crossed_note_pitches;
+    use super::advance_triggers;
     use crate::{
         audio::{Backing, Synth},
         avsync::{self, AudioPlan, DriftStat},
@@ -137,7 +190,6 @@ mod rt {
         backing: Option<Backing>,
         backing_key: Option<(AudioKind, u64)>,
         playing: bool,
-        start_beat: f64,
         last_time_ms: Option<f64>,
         last_trigger_beat: f64,
         backing_pending: bool,
@@ -148,6 +200,7 @@ mod rt {
         debug: bool,
         drift: DriftStat,
         frames: u32,
+        plucks: u32,
         debug_obj: Option<js_sys::Object>,
         raf_id: Option<i32>,
         raf_cb: Option<Closure<dyn FnMut(f64)>>,
@@ -167,7 +220,6 @@ mod rt {
                 backing: None,
                 backing_key: None,
                 playing: false,
-                start_beat: 0.0,
                 last_time_ms: None,
                 last_trigger_beat: -1.0,
                 backing_pending: true,
@@ -178,6 +230,7 @@ mod rt {
                 debug,
                 drift: DriftStat::default(),
                 frames: 0,
+                plucks: 0,
                 debug_obj,
                 raf_id: None,
                 raf_cb: None,
@@ -238,9 +291,8 @@ mod rt {
         pub fn start(&mut self, playhead: f64) {
             self.ensure_audio();
             self.playing = true;
-            self.start_beat = playhead.max(0.0);
             self.last_time_ms = None;
-            self.last_trigger_beat = self.start_beat - 1e-6;
+            self.last_trigger_beat = playhead.max(0.0) - 1e-6;
             self.backing_pending = true;
             self.clocked_frames = 0;
             self.was_clock = false;
@@ -248,6 +300,7 @@ mod rt {
             self.slow = false;
             self.drift = DriftStat::default();
             self.frames = 0;
+            self.plucks = 0;
         }
 
         pub fn stop(&mut self) {
@@ -378,6 +431,7 @@ mod rt {
                     ("drift", drift),
                     ("max", self.drift.max_abs_ms),
                     ("n", f64::from(self.drift.samples)),
+                    ("plucks", f64::from(self.plucks)),
                     ("t", t),
                     ("beat", beat),
                     ("speed", 1.0),
@@ -409,20 +463,27 @@ mod rt {
 
             let next_beat = match src {
                 ClockSrc::Audio => self.backing.as_ref().map_or(playhead, |b| {
-                    audio_beat(b.time_sec(), song.offset_sec, 0.0, song.bpm).max(0.0)
+                    let target = audio_beat(b.time_sec(), song.offset_sec, 0.0, song.bpm).max(0.0);
+                    // Abaikan jitter mundur kecil agar playhead tidak bergetar mundur.
+                    if target < playhead && playhead - target <= SYNC_BACK_TOLERANCE_BEATS {
+                        playhead
+                    } else {
+                        target
+                    }
                 }),
                 ClockSrc::Freeze => playhead,
                 ClockSrc::Own => playhead + beats_for(dt, song.bpm, 1.0),
             };
 
-            if next_beat > self.last_trigger_beat {
-                let pitches = crossed_note_pitches(&song.notes, self.last_trigger_beat, next_beat);
+            let trig = advance_triggers(&song.notes, self.last_trigger_beat, next_beat);
+            self.last_trigger_beat = trig.next_cursor;
+            if !trig.pitches.is_empty() {
+                self.plucks = self.plucks.saturating_add(trig.pitches.len() as u32);
                 if let Some(synth) = &self.synth {
-                    for p in pitches {
+                    for p in trig.pitches {
                         synth.pluck(p);
                     }
                 }
-                self.last_trigger_beat = next_beat;
             }
 
             if self.debug {
@@ -451,7 +512,14 @@ mod rt {
                 .map(|d| audio_beat(d, song.offset_sec, 0.0, song.bpm))
                 .unwrap_or(0.0);
             let song_end = notes_end.max(audio_end);
-            let ended = song_end > 0.0 && self.start_beat <= song_end && next_beat > song_end + 1.0;
+            // Jika tidak ada not dan iringan tidak aktif (durasi tak ada), berhenti seketika;
+            // jika ada, berhenti saat playhead mencapai max(akhir not, akhir audio jika diketahui).
+            let has_backing = self.backing.is_some();
+            let ended = if song_end <= 0.0 {
+                !has_backing
+            } else {
+                next_beat >= song_end
+            };
 
             StepOut {
                 playhead: next_beat,
@@ -547,5 +615,61 @@ mod tests {
         assert_eq!(crossed_note_pitches(&notes, 0.05, 0.5), vec![62, 64]);
         assert_eq!(crossed_note_pitches(&notes, 0.5, 1.5), vec![67]);
         assert_eq!(crossed_note_pitches(&notes, 1.5, 1.5), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn jump_does_not_burst() {
+        let notes = [
+            note(0.0, 60),
+            note(1.0, 62),
+            note(2.0, 64),
+            note(3.0, 65),
+            note(4.0, 67),
+        ];
+        // Lompat > 1 ketukan (mis. kembali dari tab latar) tidak boleh memetik not yang terlewati.
+        let s = advance_triggers(&notes, 0.0, 3.5);
+        assert!(s.pitches.is_empty());
+        assert_eq!(s.next_cursor, 3.5);
+
+        // Kemajuan wajar sesudahnya hanya memetik not setelah 3.5.
+        let s2 = advance_triggers(&notes, s.next_cursor, 4.1);
+        assert_eq!(s2.pitches, vec![67]);
+        assert_eq!(s2.next_cursor, 4.1);
+
+        // Lompatan mundur besar juga tidak memetik dan memindahkan kursor.
+        let s3 = advance_triggers(&notes, 4.1, 1.5);
+        assert!(s3.pitches.is_empty());
+        assert_eq!(s3.next_cursor, 1.5);
+    }
+
+    #[test]
+    fn small_back_jitter_ignored() {
+        let notes = [note(0.0, 60), note(1.0, 62), note(1.5, 64)];
+        let s1 = advance_triggers(&notes, 0.5, 1.0);
+        assert_eq!(s1.pitches, vec![62]);
+        assert_eq!(s1.next_cursor, 1.0);
+
+        // Jitter mundur kecil (0.02 <= SYNC_BACK_TOLERANCE_BEATS): abaikan, kursor tetap di 1.0.
+        let s2 = advance_triggers(&notes, s1.next_cursor, 0.98);
+        assert!(s2.pitches.is_empty());
+        assert_eq!(s2.next_cursor, 1.0);
+
+        // Maju sedikit setelah jitter tidak membunyikan ulang not di beat 1.0.
+        let s3 = advance_triggers(&notes, s2.next_cursor, 1.05);
+        assert!(s3.pitches.is_empty());
+        assert_eq!(s3.next_cursor, 1.05);
+    }
+
+    #[test]
+    fn normal_advance_plucks_once() {
+        let notes = [note(0.0, 60), note(0.5, 62), note(0.5, 64), note(1.0, 67)];
+        let s1 = advance_triggers(&notes, -1e-6, 0.25);
+        assert_eq!(s1.pitches, vec![60]);
+        let s2 = advance_triggers(&notes, s1.next_cursor, 0.6);
+        assert_eq!(s2.pitches, vec![62, 64]);
+        let s3 = advance_triggers(&notes, s2.next_cursor, 1.0);
+        assert_eq!(s3.pitches, vec![67]);
+        let s4 = advance_triggers(&notes, s3.next_cursor, 1.25);
+        assert!(s4.pitches.is_empty());
     }
 }

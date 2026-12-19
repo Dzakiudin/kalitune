@@ -20,7 +20,7 @@ pub mod draw;
 #[cfg(target_arch = "wasm32")]
 pub mod editor;
 
-use kalitune_core::AudioKind;
+use kalitune_core::{AudioKind, AudioTrack};
 
 use crate::errors::ApiError;
 
@@ -268,6 +268,75 @@ pub fn svg_data_uri(svg: &str) -> String {
         "data:image/svg+xml;base64,{}",
         base64_encode(svg.as_bytes())
     )
+}
+
+/// Hasil penggabungan daftar trek audio server dengan `semitones` lokal yang tertunda.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub struct MergedAudio {
+    pub tracks: Vec<AudioTrack>,
+    pub new_track_needs_shift: bool,
+}
+
+/// Gabungkan daftar audio dari server (setelah unggah atau hapus) dengan `semitones` lokal.
+///
+/// - Untuk trek yang tidak baru diunggah dan nama filenya sama dengan lokal, pertahankan
+///   `semitones` lokal agar transposisi yang belum disimpan tidak hilang.
+/// - Untuk trek yang baru diunggah (`uploaded_kind`), mulai dari nilai server lalu bawa
+///   selisih transposisi tertunda (`local - saved`) bila tak nol; setel `new_track_needs_shift`
+///   agar editor menampilkan catatan bahwa nada trek baru belum digeser sampai disimpan.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn merge_server_audio(
+    server_audio: &[AudioTrack],
+    local_audio: &[AudioTrack],
+    saved_semitones: &[(AudioKind, i8)],
+    uploaded_kind: Option<AudioKind>,
+) -> MergedAudio {
+    let pending_delta: i32 = local_audio
+        .iter()
+        .find_map(|lt| {
+            let saved = saved_semitones
+                .iter()
+                .find(|(k, _)| *k == lt.kind)
+                .map_or(0, |(_, s)| *s);
+            let diff = i32::from(lt.semitones) - i32::from(saved);
+            (diff != 0).then_some(diff)
+        })
+        .unwrap_or(0);
+
+    let mut new_track_needs_shift = false;
+    let tracks = server_audio
+        .iter()
+        .map(|st| {
+            if uploaded_kind == Some(st.kind) {
+                if pending_delta != 0 {
+                    new_track_needs_shift = true;
+                    let carried = (i32::from(st.semitones) + pending_delta).clamp(-12, 12) as i8;
+                    AudioTrack {
+                        semitones: carried,
+                        ..st.clone()
+                    }
+                } else {
+                    st.clone()
+                }
+            } else if let Some(lt) = local_audio
+                .iter()
+                .find(|lt| lt.kind == st.kind && lt.file == st.file)
+            {
+                AudioTrack {
+                    semitones: lt.semitones,
+                    ..st.clone()
+                }
+            } else {
+                st.clone()
+            }
+        })
+        .collect();
+
+    MergedAudio {
+        tracks,
+        new_track_needs_shift,
+    }
 }
 
 /// Pesan galat ramah pengguna di Studio; menampilkan pesan `{"error"}` dari server bila ada.
@@ -1284,6 +1353,95 @@ mod tests {
         assert_eq!(
             studio_error_message(&ApiError::Status(404, String::new())),
             "Lagu tidak ditemukan."
+        );
+    }
+
+    fn mk_track(kind: AudioKind, file: &str, semitones: i8) -> AudioTrack {
+        AudioTrack {
+            kind,
+            file: file.into(),
+            semitones,
+        }
+    }
+
+    #[test]
+    fn merge_server_audio_keeps_pending_transpose_on_delete() {
+        let local = [
+            mk_track(AudioKind::Original, "original.wav", 2),
+            mk_track(AudioKind::Backing, "backing.wav", 2),
+        ];
+        let saved_semi = [(AudioKind::Original, 0), (AudioKind::Backing, 0)];
+        let server_after_delete = [mk_track(AudioKind::Original, "original.wav", 0)];
+
+        let merged = merge_server_audio(&server_after_delete, &local, &saved_semi, None);
+        assert!(!merged.new_track_needs_shift);
+        assert_eq!(
+            merged.tracks,
+            vec![mk_track(AudioKind::Original, "original.wav", 2)]
+        );
+    }
+
+    #[test]
+    fn merge_server_audio_carries_pending_transpose_to_uploaded_track() {
+        let local = [mk_track(AudioKind::Original, "original.wav", 2)];
+        let saved_semi = [(AudioKind::Original, 0)];
+        let server_after_upload = [
+            mk_track(AudioKind::Original, "original.wav", 0),
+            mk_track(AudioKind::Backing, "backing.mp3", 0),
+        ];
+
+        let merged = merge_server_audio(
+            &server_after_upload,
+            &local,
+            &saved_semi,
+            Some(AudioKind::Backing),
+        );
+        assert!(merged.new_track_needs_shift);
+        assert_eq!(
+            merged.tracks,
+            vec![
+                mk_track(AudioKind::Original, "original.wav", 2),
+                mk_track(AudioKind::Backing, "backing.mp3", 2),
+            ]
+        );
+
+        // Penggantian file pada trek yang sama juga membawa transposisi tertunda
+        let server_after_replace = [mk_track(AudioKind::Original, "original.wav", 0)];
+        let replaced = merge_server_audio(
+            &server_after_replace,
+            &local,
+            &saved_semi,
+            Some(AudioKind::Original),
+        );
+        assert!(replaced.new_track_needs_shift);
+        assert_eq!(
+            replaced.tracks,
+            vec![mk_track(AudioKind::Original, "original.wav", 2)]
+        );
+    }
+
+    #[test]
+    fn merge_server_audio_clean_upload_no_shift_notice() {
+        let local = [mk_track(AudioKind::Original, "original.wav", 2)];
+        let saved_semi = [(AudioKind::Original, 2)];
+        let server_after_upload = [
+            mk_track(AudioKind::Original, "original.wav", 2),
+            mk_track(AudioKind::Backing, "backing.wav", 0),
+        ];
+
+        let merged = merge_server_audio(
+            &server_after_upload,
+            &local,
+            &saved_semi,
+            Some(AudioKind::Backing),
+        );
+        assert!(!merged.new_track_needs_shift);
+        assert_eq!(
+            merged.tracks,
+            vec![
+                mk_track(AudioKind::Original, "original.wav", 2),
+                mk_track(AudioKind::Backing, "backing.wav", 0),
+            ]
         );
     }
 }
