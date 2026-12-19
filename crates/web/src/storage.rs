@@ -6,7 +6,6 @@ use serde::{Serialize, de::DeserializeOwned};
 pub fn cal_key(keys: u8) -> String {
     format!("kalitune.cal.{keys}")
 }
-#[allow(dead_code)] // dipakai Task 10
 pub const KEY_PREFS: &str = "kalitune.prefs";
 
 fn store() -> Option<web_sys::Storage> {

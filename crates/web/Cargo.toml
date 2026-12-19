@@ -10,18 +10,18 @@ edition = "2024"
 leptos = { version = "0.8", features = ["csr"] }
 leptos_router = "0.8"
 gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
-serde = { version = "1", features = ["derive"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 web-sys = { version = "0.3", features = [
     "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "DomRect",
     "CanvasRenderingContext2d", "CanvasGradient", "TextMetrics", "Performance",
-    "Storage", "MouseEvent", "PointerEvent", "EventTarget",
+    "Storage", "MouseEvent", "PointerEvent", "KeyboardEvent", "Event", "EventTarget",
     "ResizeObserver", "ResizeObserverEntry",
     "AudioContext", "AudioContextState", "AudioDestinationNode", "AudioNode", "AudioParam",
     "GainNode", "OscillatorNode", "OscillatorType",
 ] }
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 kalitune-core = { path = "../core" }
 serde_json = "1"

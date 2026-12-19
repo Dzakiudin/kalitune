@@ -12,22 +12,65 @@ use std::{
 use kalitune_core::{
     calib::Calibration,
     layout::{layout, tine_index},
-    player::{Player, beats_for},
+    player::{Mode, Player, beats_for},
     song::Song,
 };
 use leptos::{html, prelude::*};
 use leptos_router::components::A;
 use leptos_router::hooks::use_params_map;
 use wasm_bindgen::{JsCast, closure::Closure};
-use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, PointerEvent, ResizeObserver};
+use web_sys::{
+    CanvasRenderingContext2d, Element, EventTarget, HtmlCanvasElement, KeyboardEvent, PointerEvent,
+    ResizeObserver,
+};
 
 use crate::{
     api,
     app::error_view,
     audio::Synth,
+    controls::{
+        self, KeyAction, ModePref, Prefs, SPEED_MAX, SPEED_MIN, SPEED_STEP, loop_range,
+        progress_fraction, ramp_for, round_half, seek_beat, speed_to_pct,
+    },
     stage,
-    storage::{self, cal_key},
+    storage::{self, KEY_PREFS, cal_key},
 };
+
+/// Sinyal yang dibaca/ditulis loop rAF.
+#[derive(Clone, Copy)]
+struct Ui {
+    playing: RwSignal<bool>,
+    speed_pct: RwSignal<u32>,
+    progress: RwSignal<f64>,
+    calibrating: RwSignal<bool>,
+}
+
+/// Pendengar event yang dilepas otomatis saat dibuang (halaman ditinggalkan).
+struct Listener {
+    target: EventTarget,
+    name: &'static str,
+    cb: Closure<dyn FnMut(web_sys::Event)>,
+}
+
+impl Listener {
+    fn add(
+        target: EventTarget,
+        name: &'static str,
+        f: impl FnMut(web_sys::Event) + 'static,
+    ) -> Listener {
+        let cb = Closure::<dyn FnMut(web_sys::Event)>::new(f);
+        let _ = target.add_event_listener_with_callback(name, cb.as_ref().unchecked_ref());
+        Listener { target, name, cb }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self
+            .target
+            .remove_event_listener_with_callback(self.name, self.cb.as_ref().unchecked_ref());
+    }
+}
 
 /// State yang hidup selama halaman latihan terbuka.
 struct Rt {
@@ -42,6 +85,7 @@ struct Rt {
     h: f64,
     last: Option<f64>,
     missing: usize,
+    sound: bool,
     calibrating: bool,
     observer: Option<(ResizeObserver, Closure<dyn FnMut()>)>,
 }
@@ -70,10 +114,13 @@ impl Rt {
     }
 
     fn pluck_lane(&mut self, lane: usize) {
-        let Some(pitch) = layout(self.cal.keys).and_then(|l| l.get(lane)).map(|t| t.pitch) else {
+        let Some(pitch) = layout(self.cal.keys)
+            .and_then(|l| l.get(lane))
+            .map(|t| t.pitch)
+        else {
             return;
         };
-        if let Some(s) = &self.synth {
+        if let (true, Some(s)) = (self.sound, &self.synth) {
             s.pluck(pitch);
         }
         if let Some(f) = self.flash.get_mut(lane) {
@@ -83,12 +130,16 @@ impl Rt {
 
     /// Ukur ulang canvas dari ukuran wadahnya; kalibrasi dijepit, tidak pernah di-reset.
     fn resize(&mut self) {
-        let Some(parent) = self.canvas.parent_element() else { return };
+        let Some(parent) = self.canvas.parent_element() else {
+            return;
+        };
         let r = parent.get_bounding_client_rect();
         if r.width() < 1.0 || r.height() < 1.0 {
             return;
         }
-        let dpr = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio()).max(1.0);
+        let dpr = web_sys::window()
+            .map_or(1.0, |w| w.device_pixel_ratio())
+            .max(1.0);
         self.w = r.width();
         self.h = r.height();
         self.canvas.set_width((self.w * dpr).round() as u32);
@@ -103,7 +154,9 @@ impl Rt {
 
     /// Satu frame; true bila lagu selesai.
     fn frame(&mut self, now: f64, playing: bool) -> bool {
-        let dt = self.last.map_or(0.0, |l| ((now - l) / 1000.0).clamp(0.0, 0.1));
+        let dt = self
+            .last
+            .map_or(0.0, |l| ((now - l) / 1000.0).clamp(0.0, 0.1));
         self.last = Some(now);
         let mut ended = false;
         if playing {
@@ -122,7 +175,16 @@ impl Rt {
         for f in &mut self.flash {
             *f = (*f - dt * 3.0).max(0.0);
         }
-        stage::draw(&self.ctx, self.w, self.h, &self.song, &self.player, &self.cal, &self.flash, self.calibrating);
+        stage::draw(
+            &self.ctx,
+            self.w,
+            self.h,
+            &self.song,
+            &self.player,
+            &self.cal,
+            &self.flash,
+            self.calibrating,
+        );
         if !self.calibrating {
             stage::draw_missing(&self.ctx, self.missing, self.song.keys);
         }
@@ -130,7 +192,7 @@ impl Rt {
     }
 }
 
-fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared) {
+fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared, prefs: Prefs) {
     let Some(ctx) = canvas
         .get_context("2d")
         .ok()
@@ -139,7 +201,9 @@ fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared) {
     else {
         return;
     };
-    let Some(parent) = canvas.parent_element() else { return };
+    let Some(parent) = canvas.parent_element() else {
+        return;
+    };
     let r = parent.get_bounding_client_rect();
     let (w, h) = (r.width(), r.height());
 
@@ -151,10 +215,17 @@ fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared) {
         storage::save(&cal_key(cal.keys), &cal);
     }
 
-    let missing = song.notes.iter().filter(|n| tine_index(song.keys, n.pitch).is_none()).count();
+    let missing = song
+        .notes
+        .iter()
+        .filter(|n| tine_index(song.keys, n.pitch).is_none())
+        .count();
     let lead = cal.hit_y(h) / cal.ppb + 0.5;
+    let mut player = Player::new(lead);
+    player.mode = prefs.mode.to_mode();
+    player.speed = f64::from(prefs.speed_pct) / 100.0;
     let rt = Rt {
-        player: Player::new(lead),
+        player,
         flash: vec![0.0; cal.keys as usize],
         song,
         cal,
@@ -165,6 +236,7 @@ fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared) {
         h,
         last: None,
         missing,
+        sound: prefs.sound,
         calibrating: false,
         observer: None,
     };
@@ -187,7 +259,7 @@ fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared) {
     }
 }
 
-fn start_loop(shared: Shared, alive: Arc<AtomicBool>, playing: RwSignal<bool>) {
+fn start_loop(shared: Shared, alive: Arc<AtomicBool>, ui: Ui) {
     let holder: Rc<RefCell<Option<FrameCb>>> = Rc::new(RefCell::new(None));
     let next = holder.clone();
     *next.borrow_mut() = Some(Closure::new(move |now: f64| {
@@ -197,12 +269,21 @@ fn start_loop(shared: Shared, alive: Arc<AtomicBool>, playing: RwSignal<bool>) {
             holder.borrow_mut().take();
             return;
         }
-        let ended = shared
-            .borrow_mut()
-            .as_mut()
-            .is_some_and(|rt| rt.frame(now, playing.get_untracked()));
+        let mut ended = false;
+        if let Some(rt) = shared.borrow_mut().as_mut() {
+            rt.calibrating = ui.calibrating.get_untracked();
+            ended = rt.frame(now, ui.playing.get_untracked());
+            let pct = speed_to_pct(rt.player.speed);
+            if ui.speed_pct.get_untracked() != pct {
+                ui.speed_pct.set(pct);
+            }
+            let f = progress_fraction(rt.player.beat, rt.song.len_beats());
+            if (ui.progress.get_untracked() - f).abs() > 0.0005 {
+                ui.progress.set(f);
+            }
+        }
         if ended {
-            playing.set(false);
+            ui.playing.set(false);
         }
         if let (Some(win), Some(cb)) = (web_sys::window(), holder.borrow().as_ref()) {
             let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
@@ -244,20 +325,60 @@ pub fn PracticePage() -> impl IntoView {
     }
 }
 
+fn with_rt<R>(shared: &Shared, f: impl FnOnce(&mut Rt) -> R) -> Option<R> {
+    shared.borrow_mut().as_mut().map(f)
+}
+
+/// Lepas fokus tombol supaya Spasi/Enter/pedal tetap sampai ke pendengar keyboard.
+fn blur_active() {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = el.blur();
+    }
+}
+
+fn is_fullscreen() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .is_some_and(|d| d.fullscreen_element().is_some())
+}
+
 #[component]
 fn PracticeView(song: Song) -> impl IntoView {
-    let playing = RwSignal::new(false);
+    let prefs = storage::load::<Prefs>(KEY_PREFS)
+        .unwrap_or_default()
+        .sanitized();
+    let ui = Ui {
+        playing: RwSignal::new(false),
+        speed_pct: RwSignal::new(prefs.speed_pct),
+        progress: RwSignal::new(0.0),
+        calibrating: RwSignal::new(false),
+    };
+    let playing = ui.playing;
+    let speed_pct = ui.speed_pct;
+    let wait_mode = RwSignal::new(prefs.mode == ModePref::Wait);
+    let sound = RwSignal::new(prefs.sound);
+    let bar_hidden = RwSignal::new(false);
+    let loop_open = RwSignal::new(false);
+    let loop_a = RwSignal::new(None::<f64>);
+    let loop_b = RwSignal::new(None::<f64>);
+    let ramp_sel = RwSignal::new(0u32);
+    let fullscreen = RwSignal::new(false);
     let canvas_ref = NodeRef::<html::Canvas>::new();
     let shared: Shared = Rc::new(RefCell::new(None));
     let alive = Arc::new(AtomicBool::new(true));
     let title = song.title.clone();
+    let len = song.len_beats();
 
     {
         let shared = shared.clone();
         let alive = alive.clone();
         canvas_ref.on_load(move |canvas| {
-            setup(canvas, song, &shared);
-            start_loop(shared, alive, playing);
+            setup(canvas, song, &shared, prefs);
+            start_loop(shared, alive, ui);
         });
     }
     on_cleanup({
@@ -265,13 +386,218 @@ fn PracticeView(song: Song) -> impl IntoView {
         move || alive.store(false, Ordering::Relaxed)
     });
 
+    // Pendengar window/document; dilepas saat pemilik komponen dibuang.
+    let listeners = StoredValue::new_local(Vec::<Listener>::new());
+    if let Some(win) = web_sys::window() {
+        let shared = shared.clone();
+        let keys = Listener::add(win.into(), "keydown", move |ev| {
+            let Ok(ev) = ev.dyn_into::<KeyboardEvent>() else {
+                return;
+            };
+            if ev.ctrl_key() || ev.alt_key() || ev.meta_key() || ev.repeat() {
+                return;
+            }
+            if let Some(t) = ev.target().and_then(|t| t.dyn_into::<Element>().ok())
+                && controls::ignores_key_target(&t.tag_name())
+            {
+                return;
+            }
+            let Some(action) = controls::key_action(&ev.key()) else {
+                return;
+            };
+            ev.prevent_default();
+            with_rt(&shared, |rt| {
+                rt.ensure_audio();
+                if action == KeyAction::Restart {
+                    let lead = rt.lead();
+                    rt.player.restart(lead);
+                } else if rt.player.release() {
+                    playing.set(true);
+                } else if action == KeyAction::ReleaseOrToggle {
+                    playing.update(|p| *p = !*p);
+                }
+            });
+        });
+        listeners.update_value(|l| l.push(keys));
+    }
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        let fs = Listener::add(doc.into(), "fullscreenchange", move |_| {
+            fullscreen.set(is_fullscreen())
+        });
+        listeners.update_value(|l| l.push(fs));
+    }
+
+    let save_prefs = move || {
+        storage::save(
+            KEY_PREFS,
+            &Prefs {
+                mode: if wait_mode.get_untracked() {
+                    ModePref::Wait
+                } else {
+                    ModePref::Run
+                },
+                speed_pct: speed_pct.get_untracked(),
+                sound: sound.get_untracked(),
+            },
+        );
+    };
+
+    // Terapkan loop A-B dan tempo naik ke pemutar.
+    let apply_loop = {
+        let shared = shared.clone();
+        move || {
+            with_rt(&shared, |rt| {
+                rt.player.loop_ab = loop_range(loop_a.get_untracked(), loop_b.get_untracked());
+                rt.player.ramp = ramp_for(ramp_sel.get_untracked(), rt.player.speed);
+            });
+        }
+    };
+
     let on_play = {
         let shared = shared.clone();
         move |_| {
-            if let Some(rt) = shared.borrow_mut().as_mut() {
-                rt.ensure_audio();
-            }
+            with_rt(&shared, |rt| rt.ensure_audio());
             playing.update(|p| *p = !*p);
+            blur_active();
+        }
+    };
+
+    let on_restart = {
+        let shared = shared.clone();
+        move |_| {
+            with_rt(&shared, |rt| {
+                rt.ensure_audio();
+                let lead = rt.lead();
+                rt.player.restart(lead);
+            });
+            blur_active();
+        }
+    };
+
+    let on_mode = {
+        let shared = shared.clone();
+        move |_| {
+            wait_mode.update(|w| *w = !*w);
+            let w = wait_mode.get_untracked();
+            with_rt(&shared, |rt| {
+                rt.player.mode = if w { Mode::Wait } else { Mode::Run };
+                if !w {
+                    rt.player.waiting = false;
+                }
+            });
+            save_prefs();
+            blur_active();
+        }
+    };
+
+    let on_speed = {
+        let apply_loop = apply_loop.clone();
+        let shared = shared.clone();
+        move |ev| {
+            let Ok(raw) = event_target_value(&ev).parse::<u32>() else {
+                return;
+            };
+            let pct = Prefs {
+                speed_pct: raw,
+                ..Prefs::default()
+            }
+            .sanitized()
+            .speed_pct;
+            speed_pct.set(pct);
+            with_rt(&shared, |rt| rt.player.speed = f64::from(pct) / 100.0);
+            apply_loop();
+            save_prefs();
+        }
+    };
+
+    let on_sound = {
+        let shared = shared.clone();
+        move |_| {
+            sound.update(|s| *s = !*s);
+            let on = sound.get_untracked();
+            with_rt(&shared, |rt| {
+                rt.sound = on;
+                if on {
+                    rt.ensure_audio();
+                }
+            });
+            save_prefs();
+            blur_active();
+        }
+    };
+
+    let on_calibrate = move |_| {
+        ui.calibrating.update(|c| *c = !*c);
+        blur_active();
+    };
+
+    let on_fullscreen = move |_| {
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if is_fullscreen() {
+                doc.exit_fullscreen();
+            } else if let Some(el) = doc.document_element() {
+                let _ = el.request_fullscreen();
+            }
+        }
+        blur_active();
+    };
+
+    let set_marker = |which_a: bool| {
+        let shared = shared.clone();
+        let apply_loop = apply_loop.clone();
+        move |_| {
+            let Some(b) = with_rt(&shared, |rt| round_half(rt.player.beat)) else {
+                return;
+            };
+            if which_a {
+                loop_a.set(Some(b));
+            } else {
+                loop_b.set(Some(b));
+            }
+            apply_loop();
+            blur_active();
+        }
+    };
+    let on_set_a = set_marker(true);
+    let on_set_b = set_marker(false);
+
+    let on_clear_loop = {
+        let apply_loop = apply_loop.clone();
+        move |_| {
+            loop_a.set(None);
+            loop_b.set(None);
+            apply_loop();
+            blur_active();
+        }
+    };
+
+    let on_ramp = {
+        let apply_loop = apply_loop.clone();
+        move |ev| {
+            ramp_sel.set(event_target_value(&ev).parse().unwrap_or(0));
+            apply_loop();
+        }
+    };
+
+    let on_seek = {
+        let shared = shared.clone();
+        move |ev: PointerEvent| {
+            let Some(el) = ev
+                .current_target()
+                .and_then(|t| t.dyn_into::<Element>().ok())
+            else {
+                return;
+            };
+            let r = el.get_bounding_client_rect();
+            if r.width() < 1.0 {
+                return;
+            }
+            let f = (f64::from(ev.client_x()) - r.left()) / r.width();
+            with_rt(&shared, |rt| {
+                rt.ensure_audio();
+                let b = seek_beat(f, rt.song.len_beats());
+                rt.player.seek(&rt.song, b);
+            });
         }
     };
 
@@ -295,23 +621,96 @@ fn PracticeView(song: Song) -> impl IntoView {
     let on_up = {
         let shared = shared.clone();
         move |_: PointerEvent| {
-            if let Some(rt) = shared.borrow_mut().as_mut() {
-                rt.ensure_audio();
-            }
+            with_rt(&shared, |rt| rt.ensure_audio());
+        }
+    };
+
+    let band_style = move || match loop_range(loop_a.get(), loop_b.get()) {
+        Some((a, b)) => format!(
+            "left:{:.3}%;width:{:.3}%;display:block",
+            progress_fraction(a, len) * 100.0,
+            (progress_fraction(b, len) - progress_fraction(a, len)) * 100.0
+        ),
+        None => "display:none".to_string(),
+    };
+    let marker_text = move || {
+        let f = |v: Option<f64>| v.map_or("–".to_string(), |b| format!("{b}"));
+        let (a, b) = (loop_a.get(), loop_b.get());
+        match loop_range(a, b) {
+            Some((a, b)) => format!("A {a} · B {b}"),
+            None => format!("A {} · B {}", f(a), f(b)),
         }
     };
 
     view! {
         <div class="practice">
-            <header class="bar slim">
-                <A href="/" attr:class="btn small">"Kembali"</A>
-                <h1>{title}</h1>
-                <button class="btn small" on:click=on_play>
-                    {move || if playing.get() { "Jeda" } else { "Main" }}
-                </button>
-            </header>
+            <div class="controls" class:hidden=move || bar_hidden.get()>
+                <header class="bar slim">
+                    <A href="/" attr:class="btn small">"Kembali"</A>
+                    <h1>{title}</h1>
+                    <button class="btn small" on:click=on_play>
+                        {move || if playing.get() { "Jeda" } else { "Main" }}
+                    </button>
+                    <button class="btn small" on:click=on_restart>"Ulang"</button>
+                    <button class="btn small" on:click=on_mode>
+                        {move || if wait_mode.get() { "Mode: tunggu" } else { "Mode: jalan" }}
+                    </button>
+                    <label class="tempo">
+                        "Tempo"
+                        <input
+                            type="range"
+                            min=SPEED_MIN.to_string()
+                            max=SPEED_MAX.to_string()
+                            step=SPEED_STEP.to_string()
+                            prop:value=move || speed_pct.get().to_string()
+                            on:input=on_speed
+                        />
+                        <output>{move || format!("{}%", speed_pct.get())}</output>
+                    </label>
+                    <button class="btn small" on:click=on_sound>
+                        {move || if sound.get() { "Suara: nyala" } else { "Suara: mati" }}
+                    </button>
+                    <button class="btn small" on:click=on_calibrate>"Kalibrasi"</button>
+                    <button class="btn small" on:click=move |_| { loop_open.update(|o| *o = !*o); blur_active(); }>
+                        "Loop"
+                    </button>
+                    <button class="btn small" on:click=on_fullscreen>
+                        {move || if fullscreen.get() { "Keluar layar penuh" } else { "Layar penuh" }}
+                    </button>
+                    <button class="btn small" on:click=move |_| { bar_hidden.set(true); blur_active(); }>
+                        "Sembunyikan"
+                    </button>
+                </header>
+                <div class="looprow" class:hidden=move || !loop_open.get()>
+                    <button class="btn small" on:click=on_set_a>"Set A"</button>
+                    <button class="btn small" on:click=on_set_b>"Set B"</button>
+                    <button class="btn small" on:click=on_clear_loop>"Hapus loop"</button>
+                    <span class="markers">{marker_text}</span>
+                    <label class="tempo">
+                        "Tempo naik tiap putaran"
+                        <select prop:value=move || ramp_sel.get().to_string() on:change=on_ramp>
+                            <option value="0">"Mati"</option>
+                            <option value="5">"+5%"</option>
+                            <option value="10">"+10%"</option>
+                        </select>
+                    </label>
+                </div>
+            </div>
+            <div class="progress" on:pointerdown=on_seek>
+                <div class="track">
+                    <div class="band" style=band_style></div>
+                    <div class="fill" style=move || format!("width:{:.3}%", ui.progress.get() * 100.0)></div>
+                </div>
+            </div>
             <div class="stage">
                 <canvas node_ref=canvas_ref on:pointerdown=on_down on:pointerup=on_up></canvas>
+                <button
+                    class="btn small show-bar"
+                    class:hidden=move || !bar_hidden.get()
+                    on:click=move |_| { bar_hidden.set(false); blur_active(); }
+                >
+                    "Tampilkan"
+                </button>
             </div>
         </div>
     }

@@ -6,6 +6,9 @@ mod fmt;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod geom;
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod controls;
+
 #[cfg(target_arch = "wasm32")]
 mod api;
 #[cfg(target_arch = "wasm32")]
