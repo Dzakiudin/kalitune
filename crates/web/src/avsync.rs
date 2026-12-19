@@ -2,7 +2,7 @@
 
 use kalitune_core::song::{AudioKind, AudioTrack};
 
-/// Ketukan di bawah ini dianggap belum masuk audio (lead-in).
+/// Waktu tujuan yang lebih dekat dari ini ke akhir durasi dianggap sudah melewati audio.
 const END_MARGIN_SEC: f64 = 0.05;
 
 /// Waktu audio (detik) untuk `beat`; kebalikan `audio_beat`.

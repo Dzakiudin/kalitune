@@ -68,13 +68,19 @@ impl Drop for Synth {
 pub struct Backing {
     el: HtmlAudioElement,
     failed: Rc<Cell<bool>>,
+    /// `play()` ditolak browser (autoplay): berhenti mencoba sampai gestur pengguna berikutnya.
+    blocked: Rc<Cell<bool>>,
+    /// Elemen sudah "dibuka" lewat `play()` dari gestur pengguna.
+    unlocked: Cell<bool>,
     _on_error: Closure<dyn FnMut(web_sys::Event)>,
-    swallow: Closure<dyn FnMut(JsValue)>,
+    /// Penangan penolakan `play()`. Sengaja dibocorkan (`Box::leak`): promise bisa menolak setelah `Backing`
+    /// dibuang; closure hanya menyentuh `Rc` miliknya sendiri.
+    on_reject: &'static Closure<dyn FnMut(JsValue)>,
 }
 
 impl Backing {
-    /// Mulai memuat `url`. `on_error` dipanggil sekali bila elemen melaporkan galat (404, format).
-    pub fn load(url: &str, on_error: impl Fn() + 'static) -> Option<Backing> {
+    /// Mulai memuat `url`; galat pemuatan (404, format) tercatat di `failed()`.
+    pub fn load(url: &str) -> Option<Backing> {
         let el = HtmlAudioElement::new_with_src(url).ok()?;
         el.set_preload("auto");
         // Tempo diubah tanpa mengubah nada.
@@ -83,17 +89,26 @@ impl Backing {
         }
         let failed = Rc::new(Cell::new(false));
         let f2 = failed.clone();
-        let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-            if !f2.replace(true) {
-                on_error();
+        let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| f2.set(true));
+        let _ = el.add_event_listener_with_callback("error", on_error.as_ref().unchecked_ref());
+        let blocked = Rc::new(Cell::new(false));
+        let b2 = blocked.clone();
+        let reject = Closure::<dyn FnMut(JsValue)>::new(move |err: JsValue| {
+            let name = js_sys::Reflect::get(&err, &JsValue::from_str("name"))
+                .ok()
+                .and_then(|v| v.as_string());
+            if name.as_deref() == Some("NotAllowedError") {
+                b2.set(true);
             }
         });
-        let _ = el.add_event_listener_with_callback("error", on_error.as_ref().unchecked_ref());
+        let on_reject: &'static Closure<dyn FnMut(JsValue)> = Box::leak(Box::new(reject));
         Some(Backing {
             el,
             failed,
+            blocked,
+            unlocked: Cell::new(false),
             _on_error: on_error,
-            swallow: Closure::new(|_: JsValue| {}),
+            on_reject,
         })
     }
 
@@ -101,14 +116,28 @@ impl Backing {
         self.failed.get()
     }
 
-    /// Cukup data untuk diputar (atau sedang seek, saat `currentTime` sudah di tujuan).
+    pub fn blocked(&self) -> bool {
+        self.blocked.get()
+    }
+
+    /// Dipanggil sinkron dari gestur pengguna: izinkan percobaan `play()` lagi dan, sekali,
+    /// buka elemen (iOS) dengan `play()` lalu `pause()` supaya mulai menyangga data.
+    pub fn gesture(&self) {
+        self.blocked.set(false);
+        if !self.unlocked.replace(true) && self.el.paused() {
+            self.play();
+            let _ = self.el.pause();
+        }
+    }
+
+    /// Cukup data untuk menjadi jam (atau sedang seek, saat `currentTime` sudah di tujuan).
     pub fn ready(&self) -> bool {
         !self.failed.get() && (self.el.ready_state() >= 3 || self.el.seeking())
     }
 
     pub fn play(&self) {
         if let Ok(p) = self.el.play() {
-            let _ = p.catch(&self.swallow);
+            let _ = p.catch(self.on_reject);
         }
     }
 

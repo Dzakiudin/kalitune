@@ -53,8 +53,8 @@ struct Ui {
     selected: RwSignal<Option<usize>>,
     /// Dinaikkan tiap kalibrasi berubah dari sisi panggung (seret, panah) agar panel menyegarkan diri.
     cal_tick: RwSignal<u32>,
-    /// Iringan gagal dimuat (pemberitahuan tidak memblokir).
-    audio_failed: RwSignal<bool>,
+    /// Pemberitahuan iringan (tidak memblokir).
+    audio_msg: RwSignal<Option<&'static str>>,
     /// Teks bacaan `?debug=1`.
     debug_text: RwSignal<String>,
 }
@@ -106,6 +106,20 @@ impl Drop for Leave {
     }
 }
 
+/// Lama menunggu audio siap (detik bermain) sebelum iringan dianggap gagal dan jam internal dipakai.
+const BUFFER_GRACE_SEC: f64 = 5.0;
+
+/// Siapa yang menggerakkan ketukan pada frame ini.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClockSrc {
+    /// `currentTime` audio.
+    Audio,
+    /// Jam internal (`beats_for`).
+    Own,
+    /// Ketukan ditahan sampai audio selesai menyangga.
+    Freeze,
+}
+
 /// State yang hidup selama halaman latihan terbuka.
 pub(crate) struct Rt {
     song: Song,
@@ -135,6 +149,12 @@ pub(crate) struct Rt {
     backing_pending: bool,
     /// Frame berturut-turut dengan audio sebagai jam.
     clocked_frames: u32,
+    /// Audio sedang/baru menjadi jam (untuk menahan ketukan saat menyangga).
+    was_clock: bool,
+    /// Detik berturut-turut audio belum siap saat dimainkan.
+    stall_sec: f64,
+    /// Audio belum siap lebih lama dari `BUFFER_GRACE_SEC`.
+    slow: bool,
     debug: bool,
     drift: DriftStat,
     frames: u32,
@@ -157,42 +177,74 @@ impl Rt {
         self.cal.hit_y(self.h) / self.cal.ppb + 0.5
     }
 
-    /// Atur audio untuk frame ini; true bila audio sedang berjalan sehingga menjadi jam pemutar.
-    /// Posisi ketukan tidak dimajukan di sini.
-    fn audio_pre(&mut self, playing: bool) -> bool {
-        let Some(b) = &self.backing else { return false };
+    /// Atur audio untuk frame ini dan putuskan siapa yang menjadi jam. Posisi ketukan tidak
+    /// dimajukan di sini. `dt` dipakai untuk batas waktu penyanggaan.
+    fn audio_pre(&mut self, playing: bool, dt: f64) -> ClockSrc {
+        let Some(b) = &self.backing else { return ClockSrc::Own };
         if !self.backing_on || b.failed() {
             b.pause();
-            return false;
+            self.slow = false;
+            return ClockSrc::Own;
         }
         b.set_rate(self.player.speed);
         if !playing || self.player.waiting {
             b.pause();
+            self.was_clock = false;
+            self.stall_sec = 0.0;
             // Dijeda saat menunggu: lepas penantian harus men-seek audio ke ketukan kelompok itu.
             if self.player.waiting {
                 self.backing_pending = true;
             }
-            return false;
+            return ClockSrc::Own;
         }
-        if !b.ready() {
-            return false; // belum siap: jam internal
+        let plan = avsync::plan_audio(self.player.beat, self.song.offset_sec, 0.0, self.song.bpm, b.duration());
+        let AudioPlan::Play(t) = plan else {
+            b.pause();
+            self.backing_pending = true;
+            self.was_clock = false;
+            return ClockSrc::Own;
+        };
+        if self.backing_pending || b.paused() {
+            if b.blocked() {
+                // Browser menolak play(): jangan coba tiap frame; tunggu gestur berikutnya.
+                self.was_clock = false;
+                return ClockSrc::Own;
+            }
+            // Mulai tanpa menunggu ready(): sebagian browser (iOS) baru menyangga setelah play().
+            b.seek_sec(t);
+            b.play();
+            self.backing_pending = false;
+            self.was_clock = true;
+            self.stall_sec = 0.0;
         }
-        match avsync::plan_audio(self.player.beat, self.song.offset_sec, 0.0, self.song.bpm, b.duration()) {
-            AudioPlan::Hold => {
-                b.pause();
-                self.backing_pending = true;
-                false
-            }
-            AudioPlan::Play(t) => {
-                if self.backing_pending || b.paused() {
-                    b.seek_sec(t);
-                    b.play();
-                    self.backing_pending = false;
-                    false
-                } else {
-                    true
-                }
-            }
+        if b.ready() {
+            self.stall_sec = 0.0;
+            self.slow = false;
+            self.was_clock = true;
+            ClockSrc::Audio
+        } else if self.was_clock && self.stall_sec < BUFFER_GRACE_SEC {
+            // Audio sedang menyangga: tahan ketukan (jangan maju lalu mundur lagi).
+            self.stall_sec += dt;
+            ClockSrc::Freeze
+        } else {
+            self.stall_sec += dt;
+            self.slow = true;
+            self.was_clock = false;
+            ClockSrc::Own
+        }
+    }
+
+    /// Pesan iringan untuk pengguna (None bila tak ada masalah).
+    fn audio_msg(&self) -> Option<&'static str> {
+        let b = self.backing.as_ref()?;
+        if !self.backing_on {
+            None
+        } else if b.failed() || self.slow {
+            Some("Iringan gagal dimuat")
+        } else if b.blocked() {
+            Some("Iringan tidak bisa diputar \u{2014} ketuk Main lagi")
+        } else {
+            None
         }
     }
 
@@ -228,6 +280,10 @@ impl Rt {
     }
 
     fn ensure_audio(&mut self) {
+        // Dipanggil dari gestur pengguna: buka juga elemen iringan.
+        if let Some(b) = &self.backing {
+            b.gesture();
+        }
         match &self.synth {
             Some(s) => s.resume(),
             None => self.synth = Synth::new(),
@@ -359,12 +415,13 @@ impl Rt {
 
     /// Satu frame; true bila lagu selesai.
     fn frame(&mut self, now: f64, playing: bool) -> bool {
-        let clocked = self.audio_pre(playing);
-        self.clocked_frames = if clocked { self.clocked_frames + 1 } else { 0 };
         let dt = self
             .last
             .map_or(0.0, |l| ((now - l) / 1000.0).clamp(0.0, 0.1));
         self.last = Some(now);
+        let src = self.audio_pre(playing, dt);
+        let clocked = src == ClockSrc::Audio;
+        self.clocked_frames = if clocked { self.clocked_frames + 1 } else { 0 };
         let mut ended = false;
         if playing {
             let prev = self.player.beat;
@@ -374,6 +431,7 @@ impl Rt {
                     let target = audio_beat(t, self.song.offset_sec, 0.0, self.song.bpm);
                     self.player.sync_to(&self.song, target)
                 }
+                None if src == ClockSrc::Freeze => Vec::new(),
                 None => {
                     let d = beats_for(dt, self.song.bpm, self.player.speed);
                     self.player.advance(&self.song, d)
@@ -508,6 +566,9 @@ fn setup(
         backing_on: prefs.iringan,
         backing_pending: true,
         clocked_frames: 0,
+        was_clock: false,
+        stall_sec: 0.0,
+        slow: false,
         debug,
         drift: DriftStat::default(),
         frames: 0,
@@ -558,6 +619,10 @@ fn start_loop(shared: Shared, alive: Arc<AtomicBool>, ui: Ui) {
             let pct = speed_to_pct(rt.player.speed);
             if ui.speed_pct.get_untracked() != pct {
                 ui.speed_pct.set(pct);
+            }
+            let msg = rt.audio_msg();
+            if ui.audio_msg.get_untracked() != msg {
+                ui.audio_msg.set(msg);
             }
             if rt.debug {
                 rt.frames = rt.frames.wrapping_add(1);
@@ -652,7 +717,7 @@ fn PracticeView(song: Song) -> impl IntoView {
         per_tine: RwSignal::new(false),
         selected: RwSignal::new(None),
         cal_tick: RwSignal::new(0),
-        audio_failed: RwSignal::new(false),
+        audio_msg: RwSignal::new(None),
         debug_text: RwSignal::new(String::new()),
     };
     let playing = ui.playing;
@@ -677,12 +742,10 @@ fn PracticeView(song: Song) -> impl IntoView {
     let debug = web_sys::window()
         .and_then(|w| w.location().search().ok())
         .is_some_and(|q| avsync::has_debug_flag(&q));
-    let has_audio = avsync::pick_track(&song.audio).is_some();
     let backing = avsync::pick_track(&song.audio).and_then(|kind| {
-        let url = format!("/api/songs/{}/audio/{kind}", song.id);
-        let failed = ui.audio_failed;
-        Backing::load(&url, move || failed.set(true))
+        Backing::load(&format!("/api/songs/{}/audio/{kind}", song.id))
     });
+    let has_audio = backing.is_some();
 
     {
         let shared = shared.clone();
@@ -764,6 +827,16 @@ fn PracticeView(song: Song) -> impl IntoView {
         listeners.update_value(|l| l.push(keys));
     }
     if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        // Tab disembunyikan (layar HP mati, ganti aplikasi): jeda; pengguna menekan Main untuk lanjut.
+        let vis = Listener::add(doc.clone().into(), "visibilitychange", move |_| {
+            if web_sys::window()
+                .and_then(|w| w.document())
+                .is_some_and(|d| d.hidden())
+            {
+                playing.set(false);
+            }
+        });
+        listeners.update_value(|l| l.push(vis));
         let fs = Listener::add(doc.into(), "fullscreenchange", move |_| {
             fullscreen.set(is_fullscreen())
         });
@@ -902,7 +975,6 @@ fn PracticeView(song: Song) -> impl IntoView {
                     b.set_volume(v);
                 }
             });
-            save_prefs();
         }
     };
 
@@ -1124,7 +1196,7 @@ fn PracticeView(song: Song) -> impl IntoView {
                                 step="5"
                                 prop:value=move || volume.get().to_string()
                                 on:input=on_volume
-                                on:change=move |_| blur_active()
+                                on:change=move |_| { save_prefs(); blur_active(); }
                             />
                         </label>
                     })}
@@ -1176,8 +1248,8 @@ fn PracticeView(song: Song) -> impl IntoView {
                     cal_tick=ui.cal_tick
                     song_keys=song_keys
                 />
-                <div class="notice" class:hidden=move || !ui.audio_failed.get()>
-                    "Iringan gagal dimuat"
+                <div class="notice" class:hidden=move || ui.audio_msg.get().is_none()>
+                    {move || ui.audio_msg.get().unwrap_or("")}
                 </div>
                 <div class="debugbox" class:hidden=!debug>{move || ui.debug_text.get()}</div>
                 <button
