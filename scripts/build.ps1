@@ -2,6 +2,12 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
+Push-Location $root
+try {
+    cargo clippy -p kalitune-web --target wasm32-unknown-unknown -- -D warnings
+    if ($LASTEXITCODE -ne 0) { throw "clippy (wasm32) gagal (kode $LASTEXITCODE)" }
+} finally { Pop-Location }
+
 Push-Location (Join-Path $root 'crates/web')
 try {
     trunk build --release

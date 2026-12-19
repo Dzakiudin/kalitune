@@ -2,6 +2,7 @@
 name = "kalitune-web"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 # Crate ini hanya bermakna untuk wasm32 (dibangun trunk). Semua dependensi web
 # ada di tabel target wasm32 supaya `cargo test/clippy --workspace` di host tetap

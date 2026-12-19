@@ -7,7 +7,7 @@ Status: draf, menunggu persetujuan
 
 KaliTune adalah alat bantu latihan kalimba. Not jatuh ke bilah di layar HP, dan HP ditaruh di belakang kalimba asli supaya jalur not di layar tepat di belakang bilah sungguhan. Konsepnya seperti aplikasi kalimba di TikTok @myspringlullaby, atau seperti Synthesia untuk kalimba.
 
-Versi pertama sudah ada sebagai satu file HTML (`D:\#My Project\Video animasi\kalimba-web\index.html`). Isinya: not jatuh, 17/10 bilah, kalibrasi layar ke ukuran asli (geser/tarik dan ukuran mm dengan takaran kartu ATM), mode tunggu, tempo, dan editor tab angka. KaliTune menulis ulang semua itu dari nol pakai Rust dan menambahkan fitur yang lebih lengkap.
+Versi pertama sudah ada sebagai satu file HTML (versi HTML lama, satu file). Isinya: not jatuh, 17/10 bilah, kalibrasi layar ke ukuran asli (geser/tarik dan ukuran mm dengan takaran kartu ATM), mode tunggu, tempo, dan editor tab angka. KaliTune menulis ulang semua itu dari nol pakai Rust dan menambahkan fitur yang lebih lengkap.
 
 Alasan utamanya: pemilik ingin bisa latihan **lagu apa saja dari MP3 miliknya sendiri**, terutama lagu pop yang ada vokalnya (contoh dari akun tadi: Kahitna, yung kai, Andmesh), tanpa harus menulis tab dengan tangan. Pemilik memutuskan menulisnya ulang dalam Rust.
 
