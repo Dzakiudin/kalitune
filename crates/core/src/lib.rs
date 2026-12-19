@@ -1,4 +1,5 @@
 pub mod calib;
+pub mod edit;
 pub mod layout;
 pub mod player;
 pub mod presets;
