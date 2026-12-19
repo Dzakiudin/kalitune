@@ -1162,10 +1162,12 @@ name = "kalitune-web"
 version = "0.1.0"
 dependencies = [
  "gloo-net",
+ "js-sys",
  "kalitune-core",
  "leptos",
  "leptos_router",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

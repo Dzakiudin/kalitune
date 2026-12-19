@@ -1,4 +1,6 @@
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] // dipakai UI wasm; di host hanya diuji
+mod errors;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod fmt;
 
 #[cfg(target_arch = "wasm32")]

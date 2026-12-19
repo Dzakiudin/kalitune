@@ -5,10 +5,22 @@ use leptos_router::components::{A, Route, Router, Routes};
 use leptos_router::hooks::use_params_map;
 use leptos_router::path;
 
-use crate::{api, fmt::bilah_label};
+use crate::{
+    api,
+    errors::{ApiError, user_message},
+    fmt::bilah_label,
+};
 
-const ERR_CONNECT: &str =
-    "Tidak bisa terhubung ke laptop. Pastikan kalitune jalan dan HP di Wi-Fi yang sama.";
+/// Pesan galat + tombol "Coba lagi".
+fn error_view(e: &ApiError, retry: RwSignal<u32>) -> impl IntoView + use<> {
+    let msg = user_message(e);
+    view! {
+        <div class="state">
+            <p>{msg}</p>
+            <button class="btn" on:click=move |_| retry.update(|n| *n += 1)>"Coba lagi"</button>
+        </div>
+    }
+}
 
 #[component]
 pub fn App() -> impl IntoView {
@@ -47,6 +59,9 @@ fn SongList() -> impl IntoView {
             <Suspense fallback=|| view! { <div class="state">"Memuat lagu…"</div> }>
                 {move || {
                     songs.get().map(|res| match res {
+                        Ok(list) if list.is_empty() => view! {
+                            <div class="state"><p>"Belum ada lagu."</p></div>
+                        }.into_any(),
                         Ok(list) => view! {
                             <ul class="songs">
                                 {list.into_iter().map(|s| {
@@ -54,10 +69,10 @@ fn SongList() -> impl IntoView {
                                     view! {
                                         <li>
                                             <A href=href attr:class="song">
-                                                <span>
+                                                <div>
                                                     <div class="title">{s.title}</div>
                                                     <div class="meta">{bilah_label(s.keys)}</div>
-                                                </span>
+                                                </div>
                                                 {s.has_audio.then(|| view! { <span class="tag">"ada iringan"</span> })}
                                             </A>
                                         </li>
@@ -65,14 +80,7 @@ fn SongList() -> impl IntoView {
                                 }).collect_view()}
                             </ul>
                         }.into_any(),
-                        Err(_) => view! {
-                            <div class="state">
-                                <p>{ERR_CONNECT}</p>
-                                <button class="btn" on:click=move |_| attempt.update(|n| *n += 1)>
-                                    "Coba lagi"
-                                </button>
-                            </div>
-                        }.into_any(),
+                        Err(e) => error_view(&e, attempt).into_any(),
                     })
                 }}
             </Suspense>
@@ -84,7 +92,9 @@ fn SongList() -> impl IntoView {
 #[component]
 fn PracticePlaceholder() -> impl IntoView {
     let params = use_params_map();
+    let attempt = RwSignal::new(0u32);
     let song = LocalResource::new(move || {
+        attempt.get();
         let id = params.read().get("id").unwrap_or_default();
         async move { api::get_song(&id).await }
     });
@@ -96,7 +106,7 @@ fn PracticePlaceholder() -> impl IntoView {
                 {move || {
                     song.get().map(|res| match res {
                         Ok(s) => view! { <p>{s.title}</p> }.into_any(),
-                        Err(_) => view! { <p>{ERR_CONNECT}</p> }.into_any(),
+                        Err(e) => error_view(&e, attempt).into_any(),
                     })
                 }}
             </Suspense>
