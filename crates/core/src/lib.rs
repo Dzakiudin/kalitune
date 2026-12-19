@@ -1,3 +1,4 @@
+pub mod calib;
 pub mod layout;
 pub mod song;
 pub mod tab;
