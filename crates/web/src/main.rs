@@ -1,0 +1,17 @@
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] // dipakai UI wasm; di host hanya diuji
+mod fmt;
+
+#[cfg(target_arch = "wasm32")]
+mod api;
+#[cfg(target_arch = "wasm32")]
+mod app;
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    leptos::mount::mount_to_body(app::App);
+}
+
+/// Di host (cargo test/clippy --workspace) crate ini tidak berbuat apa-apa;
+/// UI hanya dibangun untuk wasm32 lewat trunk.
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {}

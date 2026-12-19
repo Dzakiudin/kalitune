@@ -1,0 +1,14 @@
+[package]
+name = "kalitune-web"
+version = "0.1.0"
+edition = "2024"
+
+# Crate ini hanya bermakna untuk wasm32 (dibangun trunk). Semua dependensi web
+# ada di tabel target wasm32 supaya `cargo test/clippy --workspace` di host tetap
+# jalan; di host, main.rs hanya stub kosong.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+kalitune-core = { path = "../core" }
+leptos = { version = "0.8", features = ["csr"] }
+leptos_router = "0.8"
+gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
+serde = { version = "1", features = ["derive"] }
