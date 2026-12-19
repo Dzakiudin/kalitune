@@ -85,6 +85,7 @@ struct Rt {
     h: f64,
     last: Option<f64>,
     missing: usize,
+    len: f64,
     sound: bool,
     calibrating: bool,
     observer: Option<(ResizeObserver, Closure<dyn FnMut()>)>,
@@ -221,6 +222,7 @@ fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared, prefs: Prefs) {
         .filter(|n| tine_index(song.keys, n.pitch).is_none())
         .count();
     let lead = cal.hit_y(h) / cal.ppb + 0.5;
+    let song_len = song.len_beats();
     let mut player = Player::new(lead);
     player.mode = prefs.mode.to_mode();
     player.speed = f64::from(prefs.speed_pct) / 100.0;
@@ -236,6 +238,7 @@ fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared, prefs: Prefs) {
         h,
         last: None,
         missing,
+        len: song_len,
         sound: prefs.sound,
         calibrating: false,
         observer: None,
@@ -277,7 +280,7 @@ fn start_loop(shared: Shared, alive: Arc<AtomicBool>, ui: Ui) {
             if ui.speed_pct.get_untracked() != pct {
                 ui.speed_pct.set(pct);
             }
-            let f = progress_fraction(rt.player.beat, rt.song.len_beats());
+            let f = progress_fraction(rt.player.beat, rt.len);
             if (ui.progress.get_untracked() - f).abs() > 0.0005 {
                 ui.progress.set(f);
             }
@@ -366,7 +369,8 @@ fn PracticeView(song: Song) -> impl IntoView {
     let loop_a = RwSignal::new(None::<f64>);
     let loop_b = RwSignal::new(None::<f64>);
     let ramp_sel = RwSignal::new(0u32);
-    let fullscreen = RwSignal::new(false);
+    let fullscreen = RwSignal::new(is_fullscreen());
+    let user_tempo = RwSignal::new(prefs.speed_pct);
     let canvas_ref = NodeRef::<html::Canvas>::new();
     let shared: Shared = Rc::new(RefCell::new(None));
     let alive = Arc::new(AtomicBool::new(true));
@@ -398,7 +402,8 @@ fn PracticeView(song: Song) -> impl IntoView {
                 return;
             }
             if let Some(t) = ev.target().and_then(|t| t.dyn_into::<Element>().ok())
-                && controls::ignores_key_target(&t.tag_name())
+                && (controls::ignores_key_target(&t.tag_name())
+                    || t.get_attribute("role").as_deref() == Some("button"))
             {
                 return;
             }
@@ -436,7 +441,7 @@ fn PracticeView(song: Song) -> impl IntoView {
                 } else {
                     ModePref::Run
                 },
-                speed_pct: speed_pct.get_untracked(),
+                speed_pct: user_tempo.get_untracked(),
                 sound: sound.get_untracked(),
             },
         );
@@ -504,6 +509,7 @@ fn PracticeView(song: Song) -> impl IntoView {
             .sanitized()
             .speed_pct;
             speed_pct.set(pct);
+            user_tempo.set(pct);
             with_rt(&shared, |rt| rt.player.speed = f64::from(pct) / 100.0);
             apply_loop();
             save_prefs();
@@ -576,6 +582,7 @@ fn PracticeView(song: Song) -> impl IntoView {
         move |ev| {
             ramp_sel.set(event_target_value(&ev).parse().unwrap_or(0));
             apply_loop();
+            blur_active();
         }
     };
 
@@ -595,7 +602,7 @@ fn PracticeView(song: Song) -> impl IntoView {
             let f = (f64::from(ev.client_x()) - r.left()) / r.width();
             with_rt(&shared, |rt| {
                 rt.ensure_audio();
-                let b = seek_beat(f, rt.song.len_beats());
+                let b = seek_beat(f, rt.len);
                 rt.player.seek(&rt.song, b);
             });
         }
@@ -664,6 +671,7 @@ fn PracticeView(song: Song) -> impl IntoView {
                             step=SPEED_STEP.to_string()
                             prop:value=move || speed_pct.get().to_string()
                             on:input=on_speed
+                            on:change=move |_| blur_active()
                         />
                         <output>{move || format!("{}%", speed_pct.get())}</output>
                     </label>

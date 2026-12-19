@@ -84,7 +84,7 @@ pub fn key_action(key: &str) -> Option<KeyAction> {
 pub fn ignores_key_target(tag: &str) -> bool {
     matches!(
         tag.to_ascii_uppercase().as_str(),
-        "INPUT" | "SELECT" | "TEXTAREA" | "BUTTON"
+        "INPUT" | "SELECT" | "TEXTAREA" | "BUTTON" | "A"
     )
 }
 
@@ -199,6 +199,7 @@ mod tests {
         assert_eq!(key_action("x"), None);
         assert!(ignores_key_target("input"));
         assert!(ignores_key_target("BUTTON"));
+        assert!(ignores_key_target("a"));
         assert!(!ignores_key_target("CANVAS"));
     }
 
@@ -208,6 +209,8 @@ mod tests {
         assert_eq!((d.mode, d.speed_pct, d.sound), (ModePref::Run, 100, true));
         let p: Prefs = serde_json::from_str("{}").unwrap();
         assert_eq!(p, d);
+        assert!(serde_json::from_str::<Prefs>("{not json").is_err());
+        assert!(serde_json::from_str::<Prefs>(r#"{"mode":"zzz"}"#).is_err());
         let p = Prefs {
             mode: ModePref::Wait,
             speed_pct: 60,
