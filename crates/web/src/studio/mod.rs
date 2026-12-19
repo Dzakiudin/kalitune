@@ -8,6 +8,12 @@ pub mod keys;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub mod timeline;
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub mod playback;
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub mod tools;
+
 #[cfg(target_arch = "wasm32")]
 pub mod draw;
 

@@ -1,0 +1,1087 @@
+//! Alat lagu di panel kanan editor Studio (tempo, ketuk tempo, offset, transposisi,
+//! kuantisasi, ekspor/impor tab, penanda bagian, dan pengelolaan iringan).
+//! Logika murni seperti `tap_bpm` bebas dari `web-sys` sehingga diuji langsung di host.
+
+use kalitune_core::song::Note;
+
+/// Batas jeda antar ketukan (ms): lebih dari 2 detik memulai ulang hitungan.
+const TAP_MAX_GAP_MS: f64 = 2000.0;
+
+/// Jumlah maksimal selang ketukan terakhir yang dirata-rata (8 ketukan = 7 selang).
+const TAP_MAX_INTERVALS: usize = 7;
+
+/// Hitung tempo (BPM) dari daftar stempel waktu ketukan dalam milidetik.
+///
+/// Mengambil rata-rata selang ketukan terakhir (maksimal 8 ketukan terakhir / 7 selang),
+/// mengabaikan ketukan sebelum jeda lebih dari 2 detik, membulatkan ke 0,1 BPM,
+/// dan menjepit hasil ke rentang `20.0..=300.0`. Mengembalikan `None` jika ketukan
+/// yang valid kurang dari 2.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn tap_bpm(times_ms: &[f64]) -> Option<f64> {
+    if times_ms.len() < 2 {
+        return None;
+    }
+    let last = *times_ms.last()?;
+    if !last.is_finite() {
+        return None;
+    }
+
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    let mut i = times_ms.len() - 1;
+    while i > 0 && count < TAP_MAX_INTERVALS {
+        let cur = times_ms[i];
+        let prev = times_ms[i - 1];
+        let dt = cur - prev;
+        if !prev.is_finite() || !dt.is_finite() || dt <= 0.0 || dt > TAP_MAX_GAP_MS {
+            break;
+        }
+        sum += dt;
+        count += 1;
+        i -= 1;
+    }
+
+    if count == 0 {
+        return None;
+    }
+
+    let avg_ms = sum / count as f64;
+    let bpm = (60_000.0 / avg_ms).clamp(20.0, 300.0);
+    Some((bpm * 10.0).round() / 10.0)
+}
+
+/// Geser posisi `beat` semua not hasil impor sebesar `offset_beat` (>= 0).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn shift_notes(notes: &mut [Note], offset_beat: f64) {
+    let shift = if offset_beat.is_finite() {
+        offset_beat.max(0.0)
+    } else {
+        0.0
+    };
+    for n in notes {
+        n.beat = (n.beat + shift).max(0.0);
+    }
+}
+
+/// Nama baku untuk penanda bagian baru.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn next_section_name(existing_count: usize) -> String {
+    format!("Bagian {}", existing_count + 1)
+}
+
+/// Label pecahan untuk nilai grid dari `kalitune_core::transpose::GRIDS`.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn grid_label(grid: f64) -> &'static str {
+    if (grid - 1.0).abs() < 1e-6 {
+        "1"
+    } else if (grid - 0.5).abs() < 1e-6 {
+        "1/2"
+    } else if (grid - 0.25).abs() < 1e-6 {
+        "1/4"
+    } else if (grid - 0.125).abs() < 1e-6 {
+        "1/8"
+    } else {
+        "1/16"
+    }
+}
+
+/// Format angka semitone dengan tanda `+` untuk bilangan positif.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn format_semitones(s: i32) -> String {
+    if s > 0 {
+        format!("+{s}")
+    } else {
+        s.to_string()
+    }
+}
+
+/// Format offset detik dengan presisi rapi (2 desimal, atau 3 bila ada milidetik ganjil).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn format_offset(sec: f64) -> String {
+    if !sec.is_finite() {
+        return "0.00".to_string();
+    }
+    let clean = (sec * 1000.0).round() / 1000.0;
+    let clean = if clean.abs() < 1e-9 { 0.0 } else { clean };
+    if ((clean * 100.0).round() - clean * 100.0).abs() < 1e-4 {
+        format!("{clean:.2}")
+    } else {
+        format!("{clean:.3}")
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod ui {
+    use std::{cell::RefCell, rc::Rc};
+
+    use kalitune_core::{
+        AudioKind,
+        song::Section,
+        tab::{parse_tab, to_tab},
+        transpose::GRIDS,
+    };
+    use leptos::{html, prelude::*, task::spawn_local};
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::{
+        Blob, BlobPropertyBag, Clipboard, Event, HtmlAnchorElement, HtmlInputElement, Url,
+    };
+
+    use super::{
+        format_offset, format_semitones, grid_label, next_section_name, shift_notes, tap_bpm,
+    };
+    use crate::{
+        api,
+        studio::{
+            audio_kind_label,
+            editor::{
+                EditorBanner, EditorUi, SharedRt, blur_active, on_audio_replaced, schedule_draw,
+                seek_playhead, sync_ui,
+            },
+            format_bpm, safe_file_size, studio_error_message, validate_audio_file,
+        },
+    };
+
+    /// Unduh teks tab sebagai file `.txt` lalu lepas object URL.
+    fn download_txt(filename: &str, text: &str) -> Result<(), &'static str> {
+        let win = web_sys::window().ok_or("Jendela browser tidak tersedia.")?;
+        let doc = win.document().ok_or("Dokumen tidak tersedia.")?;
+        let parts = js_sys::Array::of1(&JsValue::from_str(text));
+        let bag = BlobPropertyBag::new();
+        bag.set_type("text/plain;charset=utf-8");
+        let blob = Blob::new_with_str_sequence_and_options(&parts, &bag)
+            .map_err(|_| "Gagal membuat file tab.")?;
+        let url = Url::create_object_url_with_blob(&blob).map_err(|_| "Gagal membuat tautan.")?;
+        let el = doc
+            .create_element("a")
+            .map_err(|_| "Gagal membuat elemen unduh.")?;
+        let a: HtmlAnchorElement = el.dyn_into().map_err(|_| "Gagal membuat tautan unduh.")?;
+        a.set_href(&url);
+        a.set_download(filename);
+        if let Some(body) = doc.body() {
+            let _ = body.append_child(&a);
+            a.click();
+            let _ = body.remove_child(&a);
+        } else {
+            a.click();
+        }
+        let _ = Url::revoke_object_url(&url);
+        Ok(())
+    }
+
+    fn select_export_textarea(ta_ref: &NodeRef<html::Textarea>) {
+        if let Some(ta) = ta_ref.get() {
+            let _ = ta.focus();
+            ta.select();
+        }
+    }
+
+    /// Salin teks ke papan klip; jika tidak tersedia (mis. HTTP LAN), pilih teks textarea
+    /// dan tampilkan `"Salin manual (Ctrl+C)"`.
+    fn copy_text_or_fallback(
+        text: String,
+        ta_ref: NodeRef<html::Textarea>,
+        status: RwSignal<Option<String>>,
+    ) {
+        let clipboard: Option<Clipboard> = web_sys::window().and_then(|win| {
+            let nav = win.navigator();
+            let val = js_sys::Reflect::get(&nav, &JsValue::from_str("clipboard")).ok()?;
+            if val.is_undefined() || val.is_null() {
+                return None;
+            }
+            let has_write = js_sys::Reflect::get(&val, &JsValue::from_str("writeText"))
+                .ok()
+                .is_some_and(|f| f.is_function());
+            if !has_write {
+                return None;
+            }
+            val.dyn_into::<Clipboard>().ok()
+        });
+
+        let Some(clip) = clipboard else {
+            select_export_textarea(&ta_ref);
+            status.set(Some("Salin manual (Ctrl+C)".to_string()));
+            return;
+        };
+
+        let promise = clip.write_text(&text);
+        spawn_local(async move {
+            match JsFuture::from(promise).await {
+                Ok(_) => status.set(Some("Tab disalin.".to_string())),
+                Err(_) => {
+                    select_export_textarea(&ta_ref);
+                    status.set(Some("Salin manual (Ctrl+C)".to_string()));
+                }
+            }
+        });
+    }
+
+    /// Panel alat kanan di editor Studio (bisa dilipat dari bilah atas).
+    #[component]
+    pub(in crate::studio) fn ToolsPanel(
+        shared: SharedRt,
+        ui: EditorUi,
+        open: RwSignal<bool>,
+        banner: RwSignal<Option<EditorBanner>>,
+        confirm_delete_audio: RwSignal<Option<AudioKind>>,
+        audio_busy: RwSignal<bool>,
+    ) -> impl IntoView {
+        // State lokal input tempo & ketuk tempo
+        let bpm_input = RwSignal::new(format_bpm(ui.bpm.get_untracked()));
+        let tap_times: StoredValue<Rc<RefCell<Vec<f64>>>, LocalStorage> =
+            StoredValue::new_local(Rc::new(RefCell::new(Vec::new())));
+        let tap_status = RwSignal::new(Option::<String>::None);
+
+        Effect::new(move |_| {
+            let b = ui.bpm.get();
+            let formatted = format_bpm(b);
+            if bpm_input
+                .get_untracked()
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .is_none_or(|cur| (cur - b).abs() > 1e-6)
+            {
+                bpm_input.set(formatted);
+            }
+        });
+
+        // State lokal input offset
+        let offset_input = RwSignal::new(format_offset(ui.offset_sec.get_untracked()));
+        Effect::new(move |_| {
+            let off = ui.offset_sec.get();
+            let formatted = format_offset(off);
+            if offset_input
+                .get_untracked()
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .is_none_or(|cur| (cur - off).abs() > 1e-6)
+            {
+                offset_input.set(formatted);
+            }
+        });
+
+        // State lokal transposisi
+        let session_transpose = RwSignal::new(0i32);
+        let transpose_msg = RwSignal::new(Option::<String>::None);
+
+        // State lokal kuantisasi (default 1/8 = 0.125)
+        let quant_grid = RwSignal::new("0.125".to_string());
+        let quant_msg = RwSignal::new(Option::<String>::None);
+
+        // State lokal ekspor/impor tab
+        let export_open = RwSignal::new(false);
+        let export_text = RwSignal::new(String::new());
+        let export_skipped = RwSignal::new(0usize);
+        let export_status = RwSignal::new(Option::<String>::None);
+        let export_ta_ref = NodeRef::<html::Textarea>::new();
+
+        let import_src = RwSignal::new(String::new());
+        let import_msg = RwSignal::new(Option::<String>::None);
+
+        // Perbarui pratinjau ekspor tab otomatis bila panel ekspor sedang terbuka dan dokumen berubah.
+        {
+            let sh = Rc::clone(&shared);
+            Effect::new(move |_| {
+                ui.doc_tick.get();
+                if export_open.get() {
+                    let (text, skipped) = {
+                        let rt = sh.borrow();
+                        to_tab(&rt.doc.song.notes)
+                    };
+                    export_text.set(text);
+                    export_skipped.set(skipped);
+                }
+            });
+        }
+
+        // Helper terapkan BPM baru lewat set_meta
+        let apply_bpm = {
+            let sh = Rc::clone(&shared);
+            move |next_bpm: f64| {
+                let clean = ((next_bpm.clamp(20.0, 300.0)) * 10.0).round() / 10.0;
+                {
+                    let mut rt = sh.borrow_mut();
+                    rt.doc.set_meta(|s| s.bpm = clean);
+                    rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                    rt.playback.on_tempo_or_offset_change();
+                    sync_ui(&rt, ui);
+                }
+                schedule_draw(&sh);
+            }
+        };
+
+        let on_bpm_input = {
+            let apply = apply_bpm.clone();
+            move |ev: Event| {
+                let raw = event_target_value(&ev);
+                bpm_input.set(raw.clone());
+                if let Ok(v) = raw.trim().parse::<f64>()
+                    && v.is_finite()
+                    && (20.0..=300.0).contains(&v)
+                {
+                    apply(v);
+                }
+            }
+        };
+
+        let on_bpm_change = {
+            let apply = apply_bpm.clone();
+            move |ev: Event| {
+                let raw = event_target_value(&ev);
+                if let Ok(v) = raw.trim().parse::<f64>()
+                    && v.is_finite()
+                {
+                    apply(v);
+                }
+                bpm_input.set(format_bpm(ui.bpm.get_untracked()));
+            }
+        };
+
+        let on_tap_tempo = {
+            let apply = apply_bpm.clone();
+            move |_| {
+                blur_active();
+                let Some(now) = web_sys::window()
+                    .and_then(|w| w.performance())
+                    .map(|p| p.now())
+                else {
+                    return;
+                };
+                let computed = tap_times.with_value(|rc| {
+                    let mut v = rc.borrow_mut();
+                    v.push(now);
+                    if v.len() > 16 {
+                        let excess = v.len() - 16;
+                        v.drain(0..excess);
+                    }
+                    tap_bpm(&v)
+                });
+                match computed {
+                    Some(bpm) => {
+                        apply(bpm);
+                        bpm_input.set(format_bpm(bpm));
+                        tap_status.set(Some(format!("Terukur: {} BPM", format_bpm(bpm))));
+                    }
+                    None => {
+                        tap_status.set(Some("Ketuk lagi untuk hitung tempo…".to_string()));
+                    }
+                }
+            }
+        };
+
+        // Helper terapkan offset audio
+        let apply_offset = {
+            let sh = Rc::clone(&shared);
+            move |next_sec: f64| {
+                if !next_sec.is_finite() {
+                    return;
+                }
+                let clean = (next_sec * 1000.0).round() / 1000.0;
+                let clean = if clean.abs() < 1e-9 { 0.0 } else { clean };
+                {
+                    let mut rt = sh.borrow_mut();
+                    rt.doc.set_meta(|s| s.offset_sec = clean);
+                    rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                    rt.playback.on_tempo_or_offset_change();
+                    sync_ui(&rt, ui);
+                }
+                schedule_draw(&sh);
+            }
+        };
+
+        let on_offset_input = {
+            let apply = apply_offset.clone();
+            move |ev: Event| {
+                let raw = event_target_value(&ev);
+                offset_input.set(raw.clone());
+                if let Ok(v) = raw.trim().parse::<f64>()
+                    && v.is_finite()
+                {
+                    apply(v);
+                }
+            }
+        };
+
+        let on_offset_change = {
+            let apply = apply_offset.clone();
+            move |ev: Event| {
+                let raw = event_target_value(&ev);
+                if let Ok(v) = raw.trim().parse::<f64>()
+                    && v.is_finite()
+                {
+                    apply(v);
+                }
+                offset_input.set(format_offset(ui.offset_sec.get_untracked()));
+            }
+        };
+
+        let nudge_offset = {
+            let apply = apply_offset.clone();
+            move |delta: f64| {
+                blur_active();
+                let next = ui.offset_sec.get_untracked() + delta;
+                apply(next);
+                offset_input.set(format_offset(ui.offset_sec.get_untracked()));
+            }
+        };
+
+        // Total semitone untuk ditampilkan di bagian Transposisi:
+        // pakai `semitones` trek audio bila ada, selain itu total lokal sesi.
+        let total_semitones = move || -> i32 {
+            let tracks = ui.audio_tracks.get();
+            if tracks.is_empty() {
+                session_transpose.get()
+            } else {
+                let chosen = ui.track_choice.get().kind();
+                let track = chosen
+                    .and_then(|k| tracks.iter().find(|t| t.kind == k))
+                    .or_else(|| tracks.first());
+                track.map_or(0, |t| i32::from(t.semitones))
+            }
+        };
+
+        let do_transpose = {
+            let sh = Rc::clone(&shared);
+            move |delta: i32| {
+                blur_active();
+                let cur = total_semitones();
+                if (delta < 0 && cur <= -12) || (delta > 0 && cur >= 12) {
+                    return;
+                }
+                let (snapped, octave_moved, no_audio) = {
+                    let mut rt = sh.borrow_mut();
+                    let res = rt.doc.apply_transpose(delta);
+                    rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                    let no_audio = rt.doc.song.audio.is_empty();
+                    sync_ui(&rt, ui);
+                    (res.snapped, res.octave_moved, no_audio)
+                };
+                if no_audio {
+                    session_transpose.update(|v| *v = (*v + delta).clamp(-12, 12));
+                }
+                transpose_msg.set(Some(format!(
+                    "{snapped} not digeser ke bilah terdekat, {octave_moved} not dipindah oktaf"
+                )));
+                schedule_draw(&sh);
+            }
+        };
+
+        // Kuantisasi
+        let on_quantize = {
+            let sh = Rc::clone(&shared);
+            move |_| {
+                blur_active();
+                let grid = quant_grid
+                    .get_untracked()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|g| g.is_finite() && *g > 0.0)
+                    .unwrap_or(0.125);
+                let changed = {
+                    let mut rt = sh.borrow_mut();
+                    let before = rt.doc.song.notes.clone();
+                    rt.doc.apply_quantize(grid);
+                    let changed = rt.doc.song.notes != before;
+                    if changed {
+                        rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                        sync_ui(&rt, ui);
+                    }
+                    changed
+                };
+                if changed {
+                    quant_msg.set(Some("Not dirapikan ke grid.".to_string()));
+                    schedule_draw(&sh);
+                } else {
+                    quant_msg.set(Some("Semua not sudah sejajar grid.".to_string()));
+                }
+            }
+        };
+
+        // Ekspor tab
+        let on_export_tab = {
+            let sh = Rc::clone(&shared);
+            move |_| {
+                blur_active();
+                let (text, skipped) = {
+                    let rt = sh.borrow();
+                    to_tab(&rt.doc.song.notes)
+                };
+                export_text.set(text);
+                export_skipped.set(skipped);
+                export_status.set(None);
+                export_open.set(true);
+            }
+        };
+
+        let on_copy_tab = move |_| {
+            blur_active();
+            let text = export_text.get_untracked();
+            copy_text_or_fallback(text, export_ta_ref, export_status);
+        };
+
+        let on_download_tab = {
+            let shared_sv = StoredValue::new_local(Rc::clone(&shared));
+            move |_| {
+                blur_active();
+                let filename =
+                    shared_sv.with_value(|sh| format!("{}.txt", sh.borrow().doc.song.id));
+                let text = export_text.get_untracked();
+                match download_txt(&filename, &text) {
+                    Ok(()) => export_status.set(Some(format!("Mengunduh {filename}."))),
+                    Err(msg) => export_status.set(Some(msg.to_string())),
+                }
+            }
+        };
+
+        // Impor tab: ganti semua atau tambahkan di playhead
+        let run_import = {
+            let sh = Rc::clone(&shared);
+            move |append_at_playhead: bool| {
+                blur_active();
+                let src = import_src.get_untracked();
+                if src.trim().is_empty() {
+                    import_msg.set(Some("Tempel tab angka terlebih dahulu.".to_string()));
+                    return;
+                }
+                let (keys, playhead) = {
+                    let rt = sh.borrow();
+                    (rt.doc.song.keys, rt.playhead)
+                };
+                let mut parsed = parse_tab(&src, keys);
+                if parsed.notes.is_empty() {
+                    if parsed.missing > 0 {
+                        import_msg.set(Some(format!(
+                            "Tidak ada not yang cocok ({} not dilewati karena di luar bilah).",
+                            parsed.missing
+                        )));
+                    } else {
+                        import_msg.set(Some("Tab tidak berisi not yang valid.".to_string()));
+                    }
+                    return;
+                }
+                let count = parsed.notes.len();
+                let skipped = parsed.missing;
+                {
+                    let mut rt = sh.borrow_mut();
+                    if append_at_playhead {
+                        shift_notes(&mut parsed.notes, playhead);
+                        let mut merged = rt.doc.song.notes.clone();
+                        merged.extend(parsed.notes);
+                        rt.doc.replace_notes(merged);
+                    } else {
+                        rt.doc.replace_notes(parsed.notes);
+                    }
+                    rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                    sync_ui(&rt, ui);
+                }
+                schedule_draw(&sh);
+                let msg = if append_at_playhead {
+                    if skipped > 0 {
+                        format!(
+                            "{count} not ditambahkan di ketukan {playhead:.2} ({skipped} not dilewati)."
+                        )
+                    } else {
+                        format!("{count} not ditambahkan di ketukan {playhead:.2}.")
+                    }
+                } else if skipped > 0 {
+                    format!("{count} not diimpor ({skipped} not dilewati).")
+                } else {
+                    format!("{count} not diimpor.")
+                };
+                import_msg.set(Some(msg));
+            }
+        };
+
+        // Bagian: tambah di playhead
+        let on_add_section = {
+            let sh = Rc::clone(&shared);
+            move |_| {
+                blur_active();
+                {
+                    let mut rt = sh.borrow_mut();
+                    let beat = (rt.playhead.max(0.0) * 100.0).round() / 100.0;
+                    let name = next_section_name(rt.doc.song.sections.len());
+                    rt.doc.set_meta(|s| {
+                        s.sections.push(Section { beat, name });
+                        s.sections.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+                    });
+                    rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                    sync_ui(&rt, ui);
+                }
+                schedule_draw(&sh);
+            }
+        };
+
+        // Iringan: unggah / ganti file audio
+        let on_upload_track = {
+            let sh = Rc::clone(&shared);
+            move |kind: AudioKind, ev: Event| {
+                let Some(input) = ev
+                    .target()
+                    .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+                else {
+                    return;
+                };
+                let file = input.files().and_then(|fs| fs.get(0));
+                input.set_value("");
+                let Some(file) = file else {
+                    return;
+                };
+                if audio_busy.get_untracked() {
+                    return;
+                }
+                if let Err(msg) =
+                    validate_audio_file(&file.name(), &file.type_(), safe_file_size(file.size()))
+                {
+                    banner.set(Some(EditorBanner::Err(msg.to_string())));
+                    return;
+                }
+                let song_id = sh.borrow().doc.song.id.clone();
+                let sh_async = Rc::clone(&sh);
+                audio_busy.set(true);
+                banner.set(None);
+                spawn_local(async move {
+                    match api::upload_audio(&song_id, kind, file).await {
+                        Ok(saved) => {
+                            on_audio_replaced(&sh_async, ui, kind, saved);
+                            banner.set(Some(EditorBanner::Ok(format!(
+                                "Iringan {} diperbarui.",
+                                audio_kind_label(kind)
+                            ))));
+                        }
+                        Err(e) => {
+                            banner.set(Some(EditorBanner::Err(studio_error_message(&e))));
+                        }
+                    }
+                    audio_busy.set(false);
+                });
+            }
+        };
+
+        let shared_sv = StoredValue::new_local(Rc::clone(&shared));
+
+        let at_min_transpose = move || total_semitones() <= -12;
+        let at_max_transpose = move || total_semitones() >= 12;
+
+        view! {
+            <aside class="st-ed-tools" class:hidden=move || !open.get() aria-label="Alat lagu">
+                // 1. Tempo & Ketuk tempo
+                <section class="st-tool-sec">
+                    <h3>"Tempo"</h3>
+                    <div class="st-tool-row">
+                        <label class="st-tool-inline">
+                            <span>"BPM"</span>
+                            <input
+                                type="number"
+                                class="st-tool-num"
+                                aria-label="Tempo BPM"
+                                min="20"
+                                max="300"
+                                step="0.1"
+                                prop:value=move || bpm_input.get()
+                                on:input=on_bpm_input
+                                on:change=on_bpm_change
+                            />
+                        </label>
+                        <button
+                            type="button"
+                            class="btn small"
+                            on:click=on_tap_tempo
+                        >"Ketuk tempo"</button>
+                    </div>
+                    {move || tap_status.get().map(|m| view! {
+                        <p class="st-tool-note">{m}</p>
+                    })}
+                </section>
+
+                // 2. Offset audio
+                <section class="st-tool-sec">
+                    <h3>"Offset audio"</h3>
+                    <div class="st-tool-row">
+                        <input
+                            type="number"
+                            class="st-tool-num"
+                            aria-label="Offset audio (detik)"
+                            step="0.01"
+                            prop:value=move || offset_input.get()
+                            on:input=on_offset_input
+                            on:change=on_offset_change
+                        />
+                        <span class="st-tool-unit">"detik"</span>
+                    </div>
+                    <div class="st-tool-row">
+                        <button
+                            type="button"
+                            class="btn small"
+                            on:click={
+                                let f = nudge_offset.clone();
+                                move |_| f(-0.01)
+                            }
+                        >"−10 ms"</button>
+                        <button
+                            type="button"
+                            class="btn small"
+                            on:click=move |_| nudge_offset(0.01)
+                        >"+10 ms"</button>
+                    </div>
+                </section>
+
+                // 3. Transposisi
+                <section class="st-tool-sec">
+                    <h3>"Transposisi"</h3>
+                    <div class="st-tool-row">
+                        <button
+                            type="button"
+                            class="btn small"
+                            aria-label="Turunkan 1 semitone"
+                            prop:disabled=at_min_transpose
+                            on:click={
+                                let f = do_transpose.clone();
+                                move |_| f(-1)
+                            }
+                        >"−1"</button>
+                        <span class="st-num st-tool-semi" aria-live="polite">
+                            {move || format!("{} st", format_semitones(total_semitones()))}
+                        </span>
+                        <button
+                            type="button"
+                            class="btn small"
+                            aria-label="Naikkan 1 semitone"
+                            prop:disabled=at_max_transpose
+                            on:click=move |_| do_transpose(1)
+                        >"+1"</button>
+                    </div>
+                    {move || transpose_msg.get().map(|m| view! {
+                        <p class="st-tool-result" role="status">{m}</p>
+                    })}
+                    <p class="st-tool-note">"Nada iringan ikut digeser saat disimpan (butuh ffmpeg)"</p>
+                </section>
+
+                // 4. Kuantisasi
+                <section class="st-tool-sec">
+                    <h3>"Kuantisasi"</h3>
+                    <div class="st-tool-row">
+                        <select
+                            class="st-tool-sel"
+                            aria-label="Grid kuantisasi"
+                            prop:value=move || quant_grid.get()
+                            on:change=move |ev: Event| {
+                                quant_grid.set(event_target_value(&ev));
+                                blur_active();
+                            }
+                        >
+                            {GRIDS.iter().map(|&g| {
+                                let val = g.to_string();
+                                let lbl = grid_label(g);
+                                view! { <option value=val>{lbl}</option> }
+                            }).collect_view()}
+                        </select>
+                        <button
+                            type="button"
+                            class="btn small"
+                            on:click=on_quantize
+                        >"Rapikan ke grid"</button>
+                    </div>
+                    {move || quant_msg.get().map(|m| view! {
+                        <p class="st-tool-result" role="status">{m}</p>
+                    })}
+                </section>
+
+                // 5. Tab angka (Ekspor & Impor)
+                <section class="st-tool-sec">
+                    <h3>"Tab angka"</h3>
+                    <div class="st-tool-row">
+                        <button
+                            type="button"
+                            class="btn small"
+                            on:click=on_export_tab
+                        >"Ekspor tab"</button>
+                    </div>
+                    {move || export_open.get().then(|| view! {
+                        <div class="st-tool-block">
+                            <textarea
+                                class="st-tool-tab"
+                                rows="4"
+                                readonly=true
+                                aria-label="Hasil ekspor tab"
+                                node_ref=export_ta_ref
+                                prop:value=move || export_text.get()
+                            />
+                            {move || {
+                                let sk = export_skipped.get();
+                                (sk > 0).then(|| view! {
+                                    <p class="st-tool-warn">
+                                        {format!("{sk} not di luar bilah tidak bisa ditulis ke tab.")}
+                                    </p>
+                                })
+                            }}
+                            <div class="st-tool-row">
+                                <button
+                                    type="button"
+                                    class="btn small"
+                                    on:click=on_copy_tab
+                                >"Salin"</button>
+                                <button
+                                    type="button"
+                                    class="btn small"
+                                    on:click=on_download_tab
+                                >"Unduh .txt"</button>
+                            </div>
+                            {move || export_status.get().map(|m| view! {
+                                <p class="st-tool-result" role="status">{m}</p>
+                            })}
+                        </div>
+                    })}
+
+                    <div class="st-tool-block">
+                        <label class="st-tool-sublabel">"Impor tab"</label>
+                        <textarea
+                            class="st-tool-tab"
+                            rows="3"
+                            aria-label="Impor tab angka"
+                            placeholder="Contoh: 1 1 5 5 6 6 5:2"
+                            prop:value=move || import_src.get()
+                            on:input=move |ev: Event| import_src.set(event_target_value(&ev))
+                        />
+                        <div class="st-tool-row">
+                            <button
+                                type="button"
+                                class="btn small"
+                                on:click={
+                                    let f = run_import.clone();
+                                    move |_| f(false)
+                                }
+                            >"Ganti semua not"</button>
+                            <button
+                                type="button"
+                                class="btn small"
+                                on:click=move |_| run_import(true)
+                            >"Tambahkan di playhead"</button>
+                        </div>
+                        {move || import_msg.get().map(|m| view! {
+                            <p class="st-tool-result" role="status">{m}</p>
+                        })}
+                    </div>
+                </section>
+
+                // 6. Penanda bagian
+                <section class="st-tool-sec">
+                    <div class="st-tool-head">
+                        <h3>"Bagian"</h3>
+                        <button
+                            type="button"
+                            class="btn small"
+                            on:click=on_add_section
+                        >"Tambah di playhead"</button>
+                    </div>
+                    {move || {
+                        let list = ui.sections.get();
+                        if list.is_empty() {
+                            view! {
+                                <p class="st-tool-note">"Belum ada penanda bagian."</p>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <ul class="st-sec-list">
+                                    {list.into_iter().enumerate().map(|(idx, sec)| {
+                                        let beat = sec.beat;
+                                        view! {
+                                            <li class="st-sec-item">
+                                                <button
+                                                    type="button"
+                                                    class="st-sec-beat st-num"
+                                                    title="Lompat ke bagian ini"
+                                                    on:click=move |_| {
+                                                        blur_active();
+                                                        let sh = shared_sv.with_value(Rc::clone);
+                                                        seek_playhead(&sh, ui, beat);
+                                                    }
+                                                >{format!("{beat:.2}")}</button>
+                                                <input
+                                                    type="text"
+                                                    class="st-sec-name"
+                                                    aria-label=format!("Nama bagian {}", idx + 1)
+                                                    prop:value=sec.name
+                                                    on:input=move |ev: Event| {
+                                                        let val = event_target_value(&ev);
+                                                        let sh = shared_sv.with_value(Rc::clone);
+                                                        {
+                                                            let mut rt = sh.borrow_mut();
+                                                            rt.doc.set_meta(|s| {
+                                                                if let Some(target) = s.sections.get_mut(idx) {
+                                                                    target.name = val;
+                                                                }
+                                                            });
+                                                            rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                                                            sync_ui(&rt, ui);
+                                                        }
+                                                        schedule_draw(&sh);
+                                                    }
+                                                />
+                                                <button
+                                                    type="button"
+                                                    class="btn small st-btn-danger st-sec-del"
+                                                    aria-label="Hapus bagian"
+                                                    on:click=move |_| {
+                                                        blur_active();
+                                                        let sh = shared_sv.with_value(Rc::clone);
+                                                        {
+                                                            let mut rt = sh.borrow_mut();
+                                                            rt.doc.set_meta(|s| {
+                                                                if idx < s.sections.len() {
+                                                                    s.sections.remove(idx);
+                                                                }
+                                                            });
+                                                            rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                                                            sync_ui(&rt, ui);
+                                                        }
+                                                        schedule_draw(&sh);
+                                                    }
+                                                >"Hapus"</button>
+                                            </li>
+                                        }
+                                    }).collect_view()}
+                                </ul>
+                            }.into_any()
+                        }
+                    }}
+                </section>
+
+                // 7. Iringan (daftar track Asli / Tanpa vokal)
+                <section class="st-tool-sec">
+                    <h3>"Iringan"</h3>
+                    <div class="st-track-list">
+                        {[AudioKind::Original, AudioKind::Backing].into_iter().map(|kind| {
+                            let upload_fn = on_upload_track.clone();
+                            let label = audio_kind_label(kind);
+                            view! {
+                                <div class="st-track-item">
+                                    <div class="st-track-info">
+                                        <strong>{label}</strong>
+                                        {move || {
+                                            let tracks = ui.audio_tracks.get();
+                                            match tracks.into_iter().find(|t| t.kind == kind) {
+                                                Some(t) => {
+                                                    let detail = if t.semitones != 0 {
+                                                        format!(
+                                                            "{} ({} st)",
+                                                            t.file,
+                                                            format_semitones(i32::from(t.semitones))
+                                                        )
+                                                    } else {
+                                                        t.file
+                                                    };
+                                                    view! { <span class="st-muted st-track-file">{detail}</span> }.into_any()
+                                                }
+                                                None => view! { <span class="st-muted">"Belum ada"</span> }.into_any(),
+                                            }
+                                        }}
+                                    </div>
+                                    <div class="st-track-acts">
+                                        <label class="btn small st-track-upload">
+                                            {move || {
+                                                let has = ui.audio_tracks.get().iter().any(|t| t.kind == kind);
+                                                if has { "Ganti file" } else { "Pasang file" }
+                                            }}
+                                            <input
+                                                type="file"
+                                                class="st-file-input"
+                                                accept=".mp3,.m4a,.ogg,.wav,audio/mpeg,audio/mp4,audio/ogg,audio/wav"
+                                                prop:disabled=move || audio_busy.get()
+                                                on:change=move |ev| upload_fn(kind, ev)
+                                            />
+                                        </label>
+                                        {move || {
+                                            let has = ui.audio_tracks.get().iter().any(|t| t.kind == kind);
+                                            has.then(|| view! {
+                                                <button
+                                                    type="button"
+                                                    class="btn small st-btn-danger"
+                                                    prop:disabled=move || audio_busy.get()
+                                                    on:click=move |_| {
+                                                        blur_active();
+                                                        confirm_delete_audio.set(Some(kind));
+                                                    }
+                                                >"Hapus"</button>
+                                            })
+                                        }}
+                                    </div>
+                                </div>
+                            }
+                        }).collect_view()}
+                    </div>
+                </section>
+            </aside>
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) use ui::ToolsPanel;
+
+#[cfg(test)]
+mod tests {
+    use kalitune_core::song::NoteFlags;
+
+    use super::*;
+
+    #[test]
+    fn tap_bpm_steady_120() {
+        assert_eq!(tap_bpm(&[0.0, 500.0, 1000.0, 1500.0, 2000.0]), Some(120.0));
+        // Rata-rata hanya mengambil selang 8 ketukan terakhir (7 selang)
+        let mut taps = vec![0.0, 1000.0, 2000.0]; // 60 BPM di awal
+        let base = 2000.0;
+        for k in 1..=8 {
+            taps.push(base + k as f64 * 500.0);
+        }
+        assert_eq!(tap_bpm(&taps), Some(120.0));
+    }
+
+    #[test]
+    fn tap_bpm_ignores_pause() {
+        // Awal 60 BPM (1000 ms), lalu jeda 3 detik, lalu 120 BPM (500 ms)
+        let taps = [0.0, 1000.0, 2000.0, 5000.0, 5500.0, 6000.0];
+        assert_eq!(tap_bpm(&taps), Some(120.0));
+
+        // Jeda 3 detik tepat sebelum ketukan terakhir -> mulai ulang, butuh minimal 2 ketukan baru
+        assert_eq!(tap_bpm(&[0.0, 500.0, 3500.0]), None);
+    }
+
+    #[test]
+    fn tap_bpm_needs_two() {
+        assert_eq!(tap_bpm(&[]), None);
+        assert_eq!(tap_bpm(&[1000.0]), None);
+        assert_eq!(tap_bpm(&[1000.0, 1500.0]), Some(120.0));
+    }
+
+    #[test]
+    fn tap_bpm_clamps_and_rounds() {
+        // Sangat cepat -> jepit ke 300.0
+        assert_eq!(tap_bpm(&[0.0, 100.0, 200.0]), Some(300.0));
+        // 60_000 / 450 = 133.333... -> dibulatkan 133.3
+        assert_eq!(tap_bpm(&[0.0, 450.0, 900.0]), Some(133.3));
+    }
+
+    #[test]
+    fn shift_notes_moves_all_beats() {
+        let mut notes = vec![
+            Note {
+                beat: 0.0,
+                dur: 1.0,
+                pitch: 60,
+                flags: NoteFlags::default(),
+            },
+            Note {
+                beat: 1.5,
+                dur: 0.5,
+                pitch: 64,
+                flags: NoteFlags::default(),
+            },
+        ];
+        shift_notes(&mut notes, 4.0);
+        assert_eq!(notes[0].beat, 4.0);
+        assert_eq!(notes[1].beat, 5.5);
+    }
+}

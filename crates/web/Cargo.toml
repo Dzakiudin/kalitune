@@ -25,7 +25,8 @@ web-sys = { version = "0.3", features = [
     "GainNode", "OscillatorNode", "OscillatorType",
     "HtmlMediaElement", "HtmlAudioElement", "HtmlVideoElement", "Location", "History", "CssStyleDeclaration",
     "HtmlCollection", "Node",
-    "File", "FileList", "Blob", "DragEvent", "DataTransfer",
+    "File", "FileList", "Blob", "BlobPropertyBag", "Url", "HtmlAnchorElement",
+    "Navigator", "Clipboard", "DragEvent", "DataTransfer",
     "HtmlInputElement", "HtmlTextAreaElement", "HtmlSelectElement", "SubmitEvent",
 ] }
 

@@ -11,6 +11,7 @@ use gloo_net::http::Request;
 use kalitune_core::{
     AudioKind, Song,
     edit::{Doc, lanes},
+    song::{AudioTrack, Section},
 };
 use leptos::{html, prelude::*, task::spawn_local};
 use leptos_router::hooks::{use_navigate, use_params_map, use_query_map};
@@ -23,15 +24,19 @@ use web_sys::{
 };
 
 use super::{
-    MSG_EMPTY_TAB, WindowListener, draw, format_bpm,
+    MSG_EMPTY_TAB, WindowListener, audio_kind_label, draw, format_bpm,
     keys::{EdKey, editor_key, ignores_editor_key_target},
+    playback::{
+        PlaybackRt, TrackChoice, default_track_choice, follow_playhead_beat0, resolve_track,
+    },
     prevent_window_file_drop, studio_error_message,
     timeline::{
         Hit, LEFT_GUTTER_PX, MAX_PX_PER_BEAT, MIN_PX_PER_BEAT, RULER_HEIGHT_PX, View, Waveform,
         hit_note, peaks, snap,
     },
+    tools::ToolsPanel,
 };
-use crate::{api, errors::ApiError, fmt::bilah_label};
+use crate::{api, avsync, errors::ApiError, fmt::bilah_label};
 
 /// Skala zoom bawaan (piksel per ketukan).
 const DEFAULT_PX_PER_BEAT: f64 = 80.0;
@@ -57,7 +62,7 @@ const GRID_OPTIONS: &[(&str, &str)] = &[
 
 /// Banner status di atas kanvas editor.
 #[derive(Clone, PartialEq, Eq)]
-enum EditorBanner {
+pub(super) enum EditorBanner {
     Ok(String),
     Err(String),
     Conflict,
@@ -110,33 +115,49 @@ impl DragState {
 
 /// Sinyal reaktif ringan yang disinkronkan dari `EditorRt` ke UI Leptos.
 #[derive(Clone, Copy)]
-struct EditorUi {
-    title: RwSignal<String>,
-    artist: RwSignal<String>,
-    dirty: RwSignal<bool>,
-    can_undo: RwSignal<bool>,
-    can_redo: RwSignal<bool>,
-    note_count: RwSignal<usize>,
-    sel_count: RwSignal<usize>,
-    playhead: RwSignal<f64>,
-    bpm: RwSignal<f64>,
-    keys: RwSignal<u8>,
-    scroll_beat: RwSignal<f64>,
-    scroll_max: RwSignal<f64>,
-    zoom_pct: RwSignal<u32>,
+pub(super) struct EditorUi {
+    pub title: RwSignal<String>,
+    pub artist: RwSignal<String>,
+    pub dirty: RwSignal<bool>,
+    pub can_undo: RwSignal<bool>,
+    pub can_redo: RwSignal<bool>,
+    pub note_count: RwSignal<usize>,
+    pub sel_count: RwSignal<usize>,
+    pub playhead: RwSignal<f64>,
+    pub bpm: RwSignal<f64>,
+    pub offset_sec: RwSignal<f64>,
+    pub keys: RwSignal<u8>,
+    pub scroll_beat: RwSignal<f64>,
+    pub scroll_max: RwSignal<f64>,
+    pub zoom_pct: RwSignal<u32>,
+    pub playing: RwSignal<bool>,
+    pub track_choice: RwSignal<TrackChoice>,
+    pub audio_tracks: RwSignal<Vec<AudioTrack>>,
+    pub sections: RwSignal<Vec<Section>>,
+    pub audio_msg: RwSignal<Option<&'static str>>,
+    pub debug_text: RwSignal<String>,
+    pub doc_tick: RwSignal<u64>,
 }
 
+type WaveformKey = (AudioKind, u64);
+type WaveformData = (Vec<(f32, f32)>, f64);
+
 /// State runtime editor (tidak reaktif per-frame; kanvas digambar lewat rAF tergabung).
-struct EditorRt {
-    doc: Doc,
-    lane_pitches: Vec<u8>,
-    view: View,
-    grid: f64,
-    playhead: f64,
-    waveform: Option<(Vec<(f32, f32)>, f64)>,
-    waveform_key: Option<(AudioKind, String)>,
+pub(super) struct EditorRt {
+    pub doc: Doc,
+    pub lane_pitches: Vec<u8>,
+    pub view: View,
+    pub grid: f64,
+    pub playhead: f64,
+    pub playback: PlaybackRt,
+    pub track_choice: TrackChoice,
+    pub audio_ver: u64,
+    saved_audio_semitones: Vec<(AudioKind, i8)>,
+    waveform: Option<WaveformData>,
+    waveform_key: Option<WaveformKey>,
+    waveform_cache: Vec<(WaveformKey, WaveformData)>,
     waveform_gen: u64,
-    edit_gen: u64,
+    pub edit_gen: u64,
     drag: Option<DragState>,
     cursor: &'static str,
     canvas: Option<HtmlCanvasElement>,
@@ -151,13 +172,16 @@ struct EditorRt {
     alive: Rc<Cell<bool>>,
 }
 
-type SharedRt = Rc<RefCell<EditorRt>>;
+pub(super) type SharedRt = Rc<RefCell<EditorRt>>;
 
 impl EditorRt {
-    fn new(song: Song) -> EditorRt {
+    fn new(song: Song, debug: bool) -> EditorRt {
         let lane_pitches = lanes(song.keys);
         let lane_count = lane_pitches.len();
-        EditorRt {
+        let track_choice = default_track_choice(&song.audio);
+        let audio_ver = song.rev;
+        let saved_audio_semitones = song.audio.iter().map(|t| (t.kind, t.semitones)).collect();
+        let mut rt = EditorRt {
             doc: Doc::new(song),
             lane_pitches,
             view: View {
@@ -170,8 +194,13 @@ impl EditorRt {
             },
             grid: DEFAULT_GRID,
             playhead: 0.0,
+            playback: PlaybackRt::new(debug),
+            track_choice,
+            audio_ver,
+            saved_audio_semitones,
             waveform: None,
             waveform_key: None,
+            waveform_cache: Vec::new(),
             waveform_gen: 0,
             edit_gen: 0,
             drag: None,
@@ -186,11 +215,28 @@ impl EditorRt {
             raf_cb: None,
             observer: None,
             alive: Rc::new(Cell::new(true)),
-        }
+        };
+        rt.sync_backing_for_choice();
+        rt
+    }
+
+    fn audio_url_with_ver(&self, kind: AudioKind) -> String {
+        format!(
+            "{}?v={}",
+            api::audio_url(&self.doc.song.id, kind),
+            self.audio_ver
+        )
+    }
+
+    fn sync_backing_for_choice(&mut self) {
+        let target = resolve_track(self.track_choice, &self.doc.song.audio)
+            .map(|k| (k, self.audio_ver, self.audio_url_with_ver(k)));
+        self.playback.sync_backing(target);
     }
 
     fn cleanup(&mut self) {
         self.alive.set(false);
+        self.playback.cleanup();
         if let (Some(win), Some(id)) = (web_sys::window(), self.raf_id.take()) {
             let _ = win.cancel_animation_frame(id);
         }
@@ -199,6 +245,7 @@ impl EditorRt {
         if let Some((obs, _)) = self.observer.take() {
             obs.disconnect();
         }
+        self.waveform_cache.clear();
         self.drag = None;
         self.canvas = None;
         self.ctx = None;
@@ -423,7 +470,7 @@ impl Drop for NonPassiveListener {
     }
 }
 
-fn schedule_draw(shared: &SharedRt) {
+pub(super) fn schedule_draw(shared: &SharedRt) {
     let mut rt = shared.borrow_mut();
     if rt.raf_pending || !rt.alive.get() {
         return;
@@ -451,7 +498,7 @@ fn schedule_draw(shared: &SharedRt) {
     }
 }
 
-fn sync_ui(rt: &EditorRt, ui: EditorUi) {
+pub(super) fn sync_ui(rt: &EditorRt, ui: EditorUi) {
     if ui.title.get_untracked() != rt.doc.song.title {
         ui.title.set(rt.doc.song.title.clone());
     }
@@ -484,6 +531,9 @@ fn sync_ui(rt: &EditorRt, ui: EditorUi) {
     if (ui.bpm.get_untracked() - rt.doc.song.bpm).abs() > 1e-6 {
         ui.bpm.set(rt.doc.song.bpm);
     }
+    if (ui.offset_sec.get_untracked() - rt.doc.song.offset_sec).abs() > 1e-6 {
+        ui.offset_sec.set(rt.doc.song.offset_sec);
+    }
     if ui.keys.get_untracked() != rt.doc.song.keys {
         ui.keys.set(rt.doc.song.keys);
     }
@@ -498,6 +548,26 @@ fn sync_ui(rt: &EditorRt, ui: EditorUi) {
     let pct = ((rt.view.px_per_beat / DEFAULT_PX_PER_BEAT) * 100.0).round() as u32;
     if ui.zoom_pct.get_untracked() != pct {
         ui.zoom_pct.set(pct);
+    }
+    let playing = rt.playback.is_playing();
+    if ui.playing.get_untracked() != playing {
+        ui.playing.set(playing);
+    }
+    if ui.track_choice.get_untracked() != rt.track_choice {
+        ui.track_choice.set(rt.track_choice);
+    }
+    if ui.audio_tracks.get_untracked() != rt.doc.song.audio {
+        ui.audio_tracks.set(rt.doc.song.audio.clone());
+    }
+    if ui.sections.get_untracked() != rt.doc.song.sections {
+        ui.sections.set(rt.doc.song.sections.clone());
+    }
+    let msg = rt.playback.audio_msg();
+    if ui.audio_msg.get_untracked() != msg {
+        ui.audio_msg.set(msg);
+    }
+    if ui.doc_tick.get_untracked() != rt.edit_gen {
+        ui.doc_tick.set(rt.edit_gen);
     }
 }
 
@@ -535,7 +605,7 @@ fn canvas_coords(canvas: &HtmlCanvasElement, client_x: f64, client_y: f64) -> (f
     (client_x - rect.left(), client_y - rect.top())
 }
 
-fn blur_active() {
+pub(super) fn blur_active() {
     if let Some(el) = web_sys::window()
         .and_then(|w| w.document())
         .and_then(|d| d.active_element())
@@ -545,38 +615,41 @@ fn blur_active() {
     }
 }
 
-fn pick_waveform_track(song: &Song) -> Option<(AudioKind, String)> {
-    song.audio
-        .iter()
-        .find(|t| t.kind == AudioKind::Backing)
-        .or_else(|| song.audio.first())
-        .map(|t| (t.kind, t.file.clone()))
-}
-
-fn start_waveform_load(shared: &SharedRt) {
-    let (song_id, track_key, gen_id, alive) = {
+pub(super) fn start_waveform_load(shared: &SharedRt) {
+    let fetch_job = {
         let mut rt = shared.borrow_mut();
-        let next_key = pick_waveform_track(&rt.doc.song);
+        let next_key =
+            resolve_track(rt.track_choice, &rt.doc.song.audio).map(|k| (k, rt.audio_ver));
         if next_key == rt.waveform_key {
             return;
         }
-        rt.waveform_key = next_key.clone();
-        rt.waveform = None;
+        rt.waveform_key = next_key;
         rt.waveform_gen = rt.waveform_gen.wrapping_add(1);
-        let Some(key) = next_key else {
-            return;
-        };
-        (
-            rt.doc.song.id.clone(),
-            key,
-            rt.waveform_gen,
-            Rc::clone(&rt.alive),
-        )
+        match next_key {
+            None => {
+                rt.waveform = None;
+                None
+            }
+            Some(key) => {
+                if let Some((_, cached)) = rt.waveform_cache.iter().find(|(k, _)| *k == key) {
+                    rt.waveform = Some(cached.clone());
+                    None
+                } else {
+                    rt.waveform = None;
+                    let url = rt.audio_url_with_ver(key.0);
+                    Some((key, url, rt.waveform_gen, Rc::clone(&rt.alive)))
+                }
+            }
+        }
+    };
+
+    let Some((key, url, gen_id, alive)) = fetch_job else {
+        schedule_draw(shared);
+        return;
     };
 
     let sh = Rc::clone(shared);
     spawn_local(async move {
-        let url = api::audio_url(&song_id, track_key.0);
         let decoded = fetch_and_decode_peaks(&url).await;
         if !alive.get() {
             return;
@@ -586,6 +659,9 @@ fn start_waveform_load(shared: &SharedRt) {
                 let mut changed = false;
                 {
                     let mut rt = sh.borrow_mut();
+                    rt.waveform_cache.retain(|(k, _)| k.0 != key.0);
+                    rt.waveform_cache
+                        .push((key, (buckets.clone(), sec_per_bucket)));
                     if rt.waveform_gen == gen_id {
                         rt.waveform = Some((buckets, sec_per_bucket));
                         changed = true;
@@ -600,6 +676,180 @@ fn start_waveform_load(shared: &SharedRt) {
             }
         }
     });
+}
+
+fn start_playback(shared: &SharedRt, ui: EditorUi) {
+    let msg = {
+        let mut rt = shared.borrow_mut();
+        if !rt.alive.get() {
+            return;
+        }
+        rt.sync_backing_for_choice();
+        let ph = rt.playhead;
+        rt.playback.start(ph);
+        rt.playback.audio_msg()
+    };
+    ui.playing.set(true);
+    ui.audio_msg.set(msg);
+
+    let sh_raf = Rc::clone(shared);
+    let cb = Closure::new(move |now_ms: f64| {
+        let frame_out = {
+            let mut rt_guard = sh_raf.borrow_mut();
+            let rt = &mut *rt_guard;
+            if !rt.alive.get() || !rt.playback.is_playing() {
+                None
+            } else {
+                let cur_playhead = rt.playhead;
+                let step = rt.playback.step(now_ms, &rt.doc.song, cur_playhead);
+                rt.playhead = step.playhead;
+
+                let next_scroll =
+                    follow_playhead_beat0(rt.playhead, &rt.view, rt.css_w).map(|next_b0| {
+                        rt.view.beat0 = next_b0;
+                        (next_b0, rt.song_end_beat())
+                    });
+                let stopped_ended = step.ended;
+                if stopped_ended {
+                    rt.playback.stop();
+                }
+                if let (Some(win), Some(id)) = (web_sys::window(), rt.raf_id.take()) {
+                    let _ = win.cancel_animation_frame(id);
+                }
+                rt.raf_pending = false;
+                rt.render();
+                if !stopped_ended {
+                    rt.playback.request_next_raf();
+                }
+                Some((
+                    step.playhead,
+                    next_scroll,
+                    step.audio_msg,
+                    step.debug_text,
+                    stopped_ended,
+                ))
+            }
+        };
+        let Some((ph, next_scroll, audio_msg, next_debug, stopped_ended)) = frame_out else {
+            return;
+        };
+        if (ui.playhead.get_untracked() - ph).abs() > 0.005 {
+            ui.playhead.set(ph);
+        }
+        if let Some((b0, max_b)) = next_scroll {
+            if (ui.scroll_beat.get_untracked() - b0).abs() > 0.05 {
+                ui.scroll_beat.set(b0);
+            }
+            if (ui.scroll_max.get_untracked() - max_b).abs() > 0.5 {
+                ui.scroll_max.set(max_b);
+            }
+        }
+        if ui.audio_msg.get_untracked() != audio_msg {
+            ui.audio_msg.set(audio_msg);
+        }
+        if let Some(dbg) = next_debug {
+            ui.debug_text.set(dbg);
+        }
+        if stopped_ended {
+            ui.playing.set(false);
+        }
+    });
+
+    shared.borrow_mut().playback.schedule_raf(cb);
+}
+
+fn stop_playback(shared: &SharedRt, ui: EditorUi) {
+    let msg = {
+        let mut rt = shared.borrow_mut();
+        rt.playback.stop();
+        rt.playback.audio_msg()
+    };
+    ui.playing.set(false);
+    ui.audio_msg.set(msg);
+    schedule_draw(shared);
+}
+
+fn toggle_playback(shared: &SharedRt, ui: EditorUi) {
+    let is_playing = shared.borrow().playback.is_playing();
+    if is_playing {
+        stop_playback(shared, ui);
+    } else {
+        start_playback(shared, ui);
+    }
+}
+
+pub(super) fn seek_playhead(shared: &SharedRt, ui: EditorUi, beat: f64) {
+    {
+        let mut rt = shared.borrow_mut();
+        let clamped = beat.max(0.0);
+        rt.playhead = clamped;
+        rt.playback.on_seek(clamped);
+        if let Some(next_b0) = follow_playhead_beat0(clamped, &rt.view, rt.css_w) {
+            rt.view.beat0 = next_b0;
+        }
+        sync_ui(&rt, ui);
+    }
+    schedule_draw(shared);
+}
+
+fn select_track(shared: &SharedRt, ui: EditorUi, choice: TrackChoice) {
+    {
+        let mut rt = shared.borrow_mut();
+        rt.track_choice = choice;
+        let was_playing = rt.playback.is_playing();
+        rt.sync_backing_for_choice();
+        if was_playing {
+            let ph = rt.playhead;
+            rt.playback.ensure_audio();
+            rt.playback.on_seek(ph);
+        }
+        sync_ui(&rt, ui);
+    }
+    start_waveform_load(shared);
+    schedule_draw(shared);
+}
+
+pub(super) fn on_audio_replaced(shared: &SharedRt, ui: EditorUi, kind: AudioKind, saved: Song) {
+    {
+        let mut rt = shared.borrow_mut();
+        let had_any_audio = !rt.doc.song.audio.is_empty();
+        if rt.playback.is_playing() && rt.playback.backing_kind() == Some(kind) {
+            rt.playback.stop();
+        }
+        rt.doc.set_server_state(saved.rev, saved.audio.clone());
+        rt.saved_audio_semitones = saved.audio.iter().map(|t| (t.kind, t.semitones)).collect();
+        rt.audio_ver = rt.audio_ver.wrapping_add(1);
+        rt.waveform_cache.retain(|(k, _)| k.0 != kind);
+        rt.waveform_key = None;
+        if !had_any_audio && rt.track_choice == TrackChoice::Off {
+            rt.track_choice = default_track_choice(&rt.doc.song.audio);
+        }
+        rt.sync_backing_for_choice();
+        sync_ui(&rt, ui);
+    }
+    start_waveform_load(shared);
+    schedule_draw(shared);
+}
+
+fn on_audio_deleted(shared: &SharedRt, ui: EditorUi, kind: AudioKind, saved: Song) {
+    {
+        let mut rt = shared.borrow_mut();
+        if rt.playback.is_playing() && rt.playback.backing_kind() == Some(kind) {
+            rt.playback.stop();
+        }
+        rt.doc.set_server_state(saved.rev, saved.audio.clone());
+        rt.saved_audio_semitones = saved.audio.iter().map(|t| (t.kind, t.semitones)).collect();
+        rt.audio_ver = rt.audio_ver.wrapping_add(1);
+        rt.waveform_cache.retain(|(k, _)| k.0 != kind);
+        rt.waveform_key = None;
+        if rt.track_choice.kind() == Some(kind) {
+            rt.track_choice = default_track_choice(&rt.doc.song.audio);
+        }
+        rt.sync_backing_for_choice();
+        sync_ui(&rt, ui);
+    }
+    start_waveform_load(shared);
+    schedule_draw(shared);
 }
 
 /// Penjaga RAII untuk memastikan `AudioContext::close()` dipanggil di setiap jalur keluar.
@@ -703,9 +953,13 @@ async fn save_song_now(
     if saving.get_untracked() {
         return false;
     }
-    let (song_snapshot, sent_gen) = {
+    let (song_snapshot, sent_gen, prev_semitones) = {
         let rt = shared.borrow();
-        (rt.doc.song.clone(), rt.edit_gen)
+        (
+            rt.doc.song.clone(),
+            rt.edit_gen,
+            rt.saved_audio_semitones.clone(),
+        )
     };
     if song_snapshot.title.trim().is_empty() {
         banner.set(Some(EditorBanner::Err("Judul wajib diisi.".to_string())));
@@ -716,16 +970,48 @@ async fn save_song_now(
 
     match api::put_song(&song_snapshot).await {
         Ok(saved) => {
+            let new_semitones: Vec<(AudioKind, i8)> =
+                saved.audio.iter().map(|t| (t.kind, t.semitones)).collect();
+            let pitch_changed = new_semitones != prev_semitones;
             {
                 let mut rt = shared.borrow_mut();
-                rt.doc.set_server_state(saved.rev, saved.audio.clone());
-                if rt.edit_gen == sent_gen {
-                    rt.doc.mark_saved();
+                rt.saved_audio_semitones = new_semitones;
+                if pitch_changed {
+                    if rt.playback.is_playing() {
+                        rt.playback.stop();
+                    }
+                    rt.audio_ver = rt.audio_ver.wrapping_add(1);
+                    rt.waveform_cache.clear();
+                    rt.waveform_key = None;
+                    if rt.edit_gen == sent_gen {
+                        rt.doc = Doc::new(saved.clone());
+                    } else {
+                        let mut cur = rt.doc.song.clone();
+                        cur.rev = saved.rev;
+                        cur.audio = saved.audio.clone();
+                        let mut next_doc = Doc::new(saved.clone());
+                        next_doc.set_meta(|s| *s = cur);
+                        rt.doc = next_doc;
+                    }
+                    rt.sync_backing_for_choice();
+                } else {
+                    rt.doc.set_server_state(saved.rev, saved.audio.clone());
+                    if rt.edit_gen == sent_gen {
+                        rt.doc.mark_saved();
+                    }
                 }
                 sync_ui(&rt, ui);
             }
             saving.set(false);
-            banner.set(Some(EditorBanner::Ok("Lagu tersimpan.".to_string())));
+            if pitch_changed {
+                banner.set(Some(EditorBanner::Ok(
+                    "Lagu tersimpan. Riwayat urungkan dikosongkan setelah nada iringan berubah."
+                        .to_string(),
+                )));
+                start_waveform_load(&shared);
+            } else {
+                banner.set(Some(EditorBanner::Ok("Lagu tersimpan.".to_string())));
+            }
             schedule_draw(&shared);
             true
         }
@@ -810,6 +1096,12 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
     let navigate = use_navigate();
     let song_id = song.id.clone();
 
+    let debug = web_sys::window()
+        .and_then(|w| w.location().search().ok())
+        .is_some_and(|q| avsync::has_debug_flag(&q));
+
+    let initial_choice = default_track_choice(&song.audio);
+
     let ui = EditorUi {
         title: RwSignal::new(song.title.clone()),
         artist: RwSignal::new(song.artist.clone()),
@@ -820,24 +1112,35 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
         sel_count: RwSignal::new(0),
         playhead: RwSignal::new(0.0),
         bpm: RwSignal::new(song.bpm),
+        offset_sec: RwSignal::new(song.offset_sec),
         keys: RwSignal::new(song.keys),
         scroll_beat: RwSignal::new(0.0),
         scroll_max: RwSignal::new(32.0),
         zoom_pct: RwSignal::new(100),
+        playing: RwSignal::new(false),
+        track_choice: RwSignal::new(initial_choice),
+        audio_tracks: RwSignal::new(song.audio.clone()),
+        sections: RwSignal::new(song.sections.clone()),
+        audio_msg: RwSignal::new(None),
+        debug_text: RwSignal::new(String::new()),
+        doc_tick: RwSignal::new(0),
     };
 
     let grid_val = RwSignal::new("0.25".to_string());
+    let tools_open = RwSignal::new(true);
     let saving = RwSignal::new(false);
     let reloading = RwSignal::new(false);
     let sending_phone = RwSignal::new(false);
+    let audio_busy = RwSignal::new(false);
     let banner = RwSignal::new(Option::<EditorBanner>::None);
     let show_empty_notice = RwSignal::new(empty_tab_initial);
     let confirm_leave = RwSignal::new(false);
+    let confirm_delete_audio = RwSignal::new(Option::<AudioKind>::None);
     let sentinel_pushed = RwSignal::new(false);
     let leaving_confirmed = RwSignal::new(false);
     let leave_via_back = RwSignal::new(false);
 
-    let shared: SharedRt = Rc::new(RefCell::new(EditorRt::new(song)));
+    let shared: SharedRt = Rc::new(RefCell::new(EditorRt::new(song, debug)));
     {
         let rt = shared.borrow();
         sync_ui(&rt, ui);
@@ -995,7 +1298,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
             let Ok(kev) = ev.dyn_into::<KeyboardEvent>() else {
                 return;
             };
-            if confirm_leave.get_untracked() {
+            if confirm_leave.get_untracked() || confirm_delete_audio.get_untracked().is_some() {
                 return;
             }
             if sh_key.borrow().drag.is_some() {
@@ -1035,7 +1338,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
             match action {
                 EdKey::Save => unreachable!(),
                 EdKey::PlayPause => {
-                    // Task 8: pemutaran Studio (Spasi)
+                    toggle_playback(&sh_key, ui);
                 }
                 EdKey::Undo => {
                     let changed = {
@@ -1043,6 +1346,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                         let ok = rt.doc.undo();
                         if ok {
                             rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                            rt.playback.on_tempo_or_offset_change();
                             sync_ui(&rt, ui);
                         }
                         ok
@@ -1057,6 +1361,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                         let ok = rt.doc.redo();
                         if ok {
                             rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                            rt.playback.on_tempo_or_offset_change();
                             sync_ui(&rt, ui);
                         }
                         ok
@@ -1166,6 +1471,8 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                 }
                 if y < rt.view.top {
                     rt.playhead = rt.view.beat_at(x).max(0.0);
+                    let ph = rt.playhead;
+                    rt.playback.on_seek(ph);
                     rt.drag = Some(DragState::Ruler { pointer_id: pid });
                     rt.set_cursor("ew-resize");
                     need_capture = true;
@@ -1316,6 +1623,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                         let next = view.beat_at(x).max(0.0);
                         if (next - rt.playhead).abs() > 1e-6 {
                             rt.playhead = next;
+                            rt.playback.on_seek(next);
                             sync_ui(&rt, ui);
                             need_draw = true;
                         }
@@ -1558,6 +1866,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                 let ok = rt.doc.undo();
                 if ok {
                     rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                    rt.playback.on_tempo_or_offset_change();
                     sync_ui(&rt, ui);
                 }
                 ok
@@ -1577,6 +1886,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                 let ok = rt.doc.redo();
                 if ok {
                     rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                    rt.playback.on_tempo_or_offset_change();
                     sync_ui(&rt, ui);
                 }
                 ok
@@ -1585,6 +1895,52 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                 schedule_draw(&sh);
             }
         }
+    };
+
+    let on_play_toggle = {
+        let sh = Rc::clone(&shared);
+        move |_| {
+            blur_active();
+            toggle_playback(&sh, ui);
+        }
+    };
+
+    let on_track_change = {
+        let sh = Rc::clone(&shared);
+        move |ev: Event| {
+            let choice = TrackChoice::from_value(&event_target_value(&ev));
+            select_track(&sh, ui, choice);
+            blur_active();
+        }
+    };
+
+    let on_confirm_delete_audio = move |_| {
+        let Some(kind) = confirm_delete_audio.get_untracked() else {
+            return;
+        };
+        if audio_busy.get_untracked() {
+            return;
+        }
+        let sh = shared_sv.with_value(Rc::clone);
+        let id = sh.borrow().doc.song.id.clone();
+        audio_busy.set(true);
+        confirm_delete_audio.set(None);
+        banner.set(None);
+        spawn_local(async move {
+            match api::delete_audio(&id, kind).await {
+                Ok(saved) => {
+                    on_audio_deleted(&sh, ui, kind, saved);
+                    banner.set(Some(EditorBanner::Ok(format!(
+                        "Iringan {} dihapus.",
+                        audio_kind_label(kind)
+                    ))));
+                }
+                Err(e) => {
+                    banner.set(Some(EditorBanner::Err(studio_error_message(&e))));
+                }
+            }
+            audio_busy.set(false);
+        });
     };
 
     let on_save = {
@@ -1643,11 +1999,20 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                     Ok(fresh) => {
                         {
                             let mut rt = sh.borrow_mut();
+                            rt.playback.stop();
+                            rt.playback.drop_backing();
                             rt.lane_pitches = lanes(fresh.keys);
+                            rt.track_choice = default_track_choice(&fresh.audio);
+                            rt.saved_audio_semitones =
+                                fresh.audio.iter().map(|t| (t.kind, t.semitones)).collect();
+                            rt.audio_ver = rt.audio_ver.wrapping_add(1);
+                            rt.waveform_cache.clear();
+                            rt.waveform_key = None;
                             rt.doc = Doc::new(fresh);
                             rt.edit_gen = rt.edit_gen.wrapping_add(1);
                             rt.drag = None;
                             rt.update_lane_height();
+                            rt.sync_backing_for_choice();
                             sync_ui(&rt, ui);
                         }
                         banner.set(Some(EditorBanner::Ok(
@@ -1705,6 +2070,9 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
     };
     let on_zoom_in = move |_| zoom_by(1.25);
 
+    let is_debug = shared.borrow().playback.is_debug();
+    let shared_for_tools = Rc::clone(&shared);
+
     view! {
         <div class="st-editor">
             <header class="bar st-bar st-ed-bar">
@@ -1733,6 +2101,34 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                 </div>
 
                 <div class="st-ed-right">
+                    <button
+                        type="button"
+                        class=move || if ui.playing.get() { "btn small st-btn-playing" } else { "btn small" }
+                        title="Putar / Jeda (Spasi)"
+                        on:click=on_play_toggle
+                    >
+                        {move || if ui.playing.get() { "Jeda" } else { "Putar" }}
+                    </button>
+
+                    <label class="st-ed-grid">
+                        <span>"Iringan"</span>
+                        <select
+                            aria-label="Pilih iringan"
+                            prop:value=move || ui.track_choice.get().as_value()
+                            on:change=on_track_change
+                        >
+                            <option
+                                value="backing"
+                                prop:disabled=move || !ui.audio_tracks.get().iter().any(|t| t.kind == AudioKind::Backing)
+                            >"Tanpa vokal"</option>
+                            <option
+                                value="original"
+                                prop:disabled=move || !ui.audio_tracks.get().iter().any(|t| t.kind == AudioKind::Original)
+                            >"Asli"</option>
+                            <option value="off">"Mati"</option>
+                        </select>
+                    </label>
+
                     <label class="st-ed-grid">
                         <span>"Grid"</span>
                         <select
@@ -1780,6 +2176,16 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                     >
                         {move || if sending_phone.get() { "Mengirim…" } else { "Coba di HP" }}
                     </button>
+
+                    <button
+                        type="button"
+                        class=move || if tools_open.get() { "btn small st-btn-active" } else { "btn small" }
+                        aria-expanded=move || tools_open.get().to_string()
+                        on:click=move |_| {
+                            blur_active();
+                            tools_open.update(|v| *v = !*v);
+                        }
+                    >"Alat"</button>
                 </div>
             </header>
 
@@ -1853,15 +2259,32 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                 }.into_any(),
             })}
 
-            <div class="st-ed-stage" node_ref=stage_ref>
-                <canvas
-                    class="st-ed-canvas"
-                    node_ref=canvas_ref
-                    on:pointerdown=on_pointer_down
-                    on:pointermove=on_pointer_move
-                    on:pointerup=on_pointer_up
-                    on:pointercancel=on_pointer_cancel
-                    on:lostpointercapture=on_lost_pointer_capture
+            <div class="st-ed-body">
+                <div class="st-ed-stage" node_ref=stage_ref>
+                    <canvas
+                        class="st-ed-canvas"
+                        node_ref=canvas_ref
+                        on:pointerdown=on_pointer_down
+                        on:pointermove=on_pointer_move
+                        on:pointerup=on_pointer_up
+                        on:pointercancel=on_pointer_cancel
+                        on:lostpointercapture=on_lost_pointer_capture
+                    />
+                    {move || ui.audio_msg.get().map(|m| view! {
+                        <div class="notice" role="status">{m}</div>
+                    })}
+                    {is_debug.then(|| view! {
+                        <div class="debugbox">{move || ui.debug_text.get()}</div>
+                    })}
+                </div>
+
+                <ToolsPanel
+                    shared=shared_for_tools
+                    ui=ui
+                    open=tools_open
+                    banner=banner
+                    confirm_delete_audio=confirm_delete_audio
+                    audio_busy=audio_busy
                 />
             </div>
 
@@ -1928,6 +2351,35 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                         </div>
                     </div>
                 </div>
+            })}
+
+            {move || confirm_delete_audio.get().map(|kind| {
+                let prompt = format!(
+                    "Hapus iringan {}? File audio akan dihapus dari lagu ini.",
+                    audio_kind_label(kind)
+                );
+                view! {
+                    <div class="st-modal-backdrop" role="dialog" aria-modal="true">
+                        <div class="st-modal">
+                            <h3>"Hapus iringan"</h3>
+                            <p>{prompt}</p>
+                            <div class="st-modal-acts">
+                                <button
+                                    type="button"
+                                    class="btn small"
+                                    prop:disabled=move || audio_busy.get()
+                                    on:click=move |_| confirm_delete_audio.set(None)
+                                >"Batal"</button>
+                                <button
+                                    type="button"
+                                    class="btn small st-btn-danger"
+                                    prop:disabled=move || audio_busy.get()
+                                    on:click=on_confirm_delete_audio
+                                >"Hapus"</button>
+                            </div>
+                        </div>
+                    </div>
+                }
             })}
         </div>
     }
