@@ -2,12 +2,17 @@
 //! Logika murni (validasi, tebakan jenis audio, base64 QR, format teks) bebas dari `web-sys`
 //! sehingga bisa diuji langsung di host lewat `cargo test`.
 
-#[allow(dead_code)] // dipakai Task 7
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub mod keys;
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub mod timeline;
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)] // dipakai Task 7
 pub mod draw;
+
+#[cfg(target_arch = "wasm32")]
+pub mod editor;
 
 use kalitune_core::AudioKind;
 
@@ -277,28 +282,25 @@ pub fn studio_error_message(e: &ApiError) -> String {
 mod ui {
     use kalitune_core::{AudioKind, Song};
     use leptos::{prelude::*, task::spawn_local};
-    use leptos_router::{
-        components::A,
-        hooks::{use_navigate, use_params_map, use_query_map},
-    };
+    use leptos_router::{components::A, hooks::use_navigate};
     use wasm_bindgen::{JsCast, closure::Closure};
     use web_sys::{DragEvent, Event, EventTarget, File, HtmlInputElement, Node, SubmitEvent};
 
     use super::{
-        MSG_EMPTY_TAB, audio_kind_label, delete_confirm_text, format_bpm, format_file_size,
-        guess_audio_kind, is_desktop_width, prepare_new_song, safe_file_size, studio_error_message,
-        svg_data_uri, validate_audio_file,
+        MSG_EMPTY_TAB, audio_kind_label, delete_confirm_text, editor::StudioEditorBody, format_bpm,
+        format_file_size, guess_audio_kind, is_desktop_width, prepare_new_song, safe_file_size,
+        studio_error_message, svg_data_uri, validate_audio_file,
     };
     use crate::{api, fmt::bilah_label};
 
-    struct WindowListener {
+    pub(super) struct WindowListener {
         target: EventTarget,
         name: &'static str,
         cb: Closure<dyn FnMut(Event)>,
     }
 
     impl WindowListener {
-        fn add(
+        pub(super) fn add(
             target: EventTarget,
             name: &'static str,
             f: impl FnMut(Event) + 'static,
@@ -319,6 +321,20 @@ mod ui {
                 .target
                 .remove_event_listener_with_callback(self.name, self.cb.as_ref().unchecked_ref());
         }
+    }
+
+    /// Cegah file yang dijatuhkan di luar area drop agar browser tidak membuka file dan meninggalkan Studio.
+    pub(super) fn prevent_window_file_drop() -> Option<(WindowListener, WindowListener)> {
+        let win = web_sys::window()?;
+        let t1: EventTarget = win.clone().into();
+        let t2: EventTarget = win.into();
+        let over = WindowListener::add(t1, "dragover", |ev: Event| {
+            ev.prevent_default();
+        });
+        let drop = WindowListener::add(t2, "drop", |ev: Event| {
+            ev.prevent_default();
+        });
+        Some((over, drop))
     }
 
     fn current_window_width() -> Option<f64> {
@@ -405,6 +421,7 @@ mod ui {
     #[component]
     fn StudioHomeBody() -> impl IntoView {
         let navigate = use_navigate();
+        let _drop_guard = StoredValue::new_local(prevent_window_file_drop());
         let songs_tick = RwSignal::new(0u32);
         let songs = LocalResource::new(move || {
             songs_tick.get();
@@ -1116,7 +1133,7 @@ mod ui {
         }
     }
 
-    /// Halaman sementara `/studio/:id` (editor penuh dikerjakan di Task 7).
+    /// Halaman editor `/studio/:id`.
     #[component]
     pub fn StudioEditor() -> impl IntoView {
         let is_desktop = use_is_desktop();
@@ -1126,117 +1143,14 @@ mod ui {
                 when=move || is_desktop.get()
                 fallback=|| view! { <NarrowScreenNotice/> }
             >
-                <StudioEditorPlaceholder/>
+                <StudioEditorBody/>
             </Show>
         }
     }
-
-    #[component]
-    fn StudioEditorPlaceholder() -> impl IntoView {
-        let params = use_params_map();
-        let query = use_query_map();
-        let attempt = RwSignal::new(0u32);
-        let song = LocalResource::new(move || {
-            attempt.get();
-            let id = params.get().get("id").unwrap_or_default();
-            async move { api::get_song(&id).await }
-        });
-        let empty_tab_notice = move || query.get().get("kosong").as_deref() == Some("1");
-        let play_status = RwSignal::new(Option::<Banner>::None);
-
-        view! {
-            <header class="bar st-bar">
-                <A href="/studio" attr:class="btn small">"← Kembali"</A>
-                <h1>"KaliTune Studio"</h1>
-            </header>
-            <main class="st-wrap">
-                {move || empty_tab_notice().then(|| view! {
-                    <div class="st-banner st-banner-ok" role="status">
-                        <span>{MSG_EMPTY_TAB}</span>
-                    </div>
-                })}
-                {move || play_status.get().map(|b| view! {
-                    <div
-                        class=if b.is_error { "st-banner st-banner-err" } else { "st-banner st-banner-ok" }
-                        role=if b.is_error { "alert" } else { "status" }
-                    >
-                        <span>{b.text}</span>
-                    </div>
-                })}
-                <section class="st-card">
-                    <Suspense fallback=|| view! { <div class="state">"Memuat lagu…"</div> }>
-                        {move || {
-                            song.get().map(|res| match res {
-                                Ok(s) => {
-                                    let id = s.id.clone();
-                                    let title = s.title.clone();
-                                    let note_count = s.notes.len();
-                                    let audio_desc = if s.audio.is_empty() {
-                                        "Belum ada audio iringan".to_string()
-                                    } else {
-                                        s.audio
-                                            .iter()
-                                            .map(|a| format!("{} ({})", audio_kind_label(a.kind), a.file))
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    };
-                                    view! {
-                                        <h2>{s.title}</h2>
-                                        <p class="st-muted">
-                                            {format!(
-                                                "{} BPM · {} · {} not · {}",
-                                                format_bpm(s.bpm),
-                                                bilah_label(s.keys),
-                                                note_count,
-                                                audio_desc
-                                            )}
-                                        </p>
-                                        <p class="st-hint">
-                                            "Editor not lengkap untuk lagu ini akan ditambahkan pada tahap berikutnya."
-                                        </p>
-                                        <div class="st-acts">
-                                            <button
-                                                type="button"
-                                                class="btn small st-btn-primary"
-                                                on:click=move |_| {
-                                                    let id = id.clone();
-                                                    let title = title.clone();
-                                                    spawn_local(async move {
-                                                        match api::play_on_phone(&id).await {
-                                                            Ok(()) => play_status.set(Some(Banner {
-                                                                is_error: false,
-                                                                text: format!("Mengirim \"{title}\" ke HP."),
-                                                            })),
-                                                            Err(e) => play_status.set(Some(Banner {
-                                                                is_error: true,
-                                                                text: studio_error_message(&e),
-                                                            })),
-                                                        }
-                                                    });
-                                                }
-                                            >"Coba di HP"</button>
-                                            <A href="/studio" attr:class="btn small">"Kembali ke daftar"</A>
-                                        </div>
-                                    }.into_any()
-                                }
-                                Err(e) => view! {
-                                    <div class="state">
-                                        <p class="st-error">{studio_error_message(&e)}</p>
-                                        <button
-                                            type="button"
-                                            class="btn small"
-                                            on:click=move |_| attempt.update(|n| *n += 1)
-                                        >"Coba lagi"</button>
-                                    </div>
-                                }.into_any(),
-                            })
-                        }}
-                    </Suspense>
-                </section>
-            </main>
-        }
-    }
 }
+
+#[cfg(target_arch = "wasm32")]
+use ui::{WindowListener, prevent_window_file_drop};
 
 #[cfg(target_arch = "wasm32")]
 pub use ui::{StudioEditor, StudioHome};

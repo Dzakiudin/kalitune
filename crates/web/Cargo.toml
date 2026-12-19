@@ -13,12 +13,15 @@ leptos_router = "0.8"
 gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
     "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "DomRect",
     "CanvasRenderingContext2d", "CanvasGradient", "TextMetrics", "Performance",
-    "Storage", "MouseEvent", "PointerEvent", "KeyboardEvent", "Event", "EventTarget",
+    "Storage", "MouseEvent", "PointerEvent", "WheelEvent", "KeyboardEvent",
+    "BeforeUnloadEvent", "Event", "EventTarget", "AddEventListenerOptions",
     "ResizeObserver", "ResizeObserverEntry", "HtmlDetailsElement",
-    "AudioContext", "AudioContextState", "AudioDestinationNode", "AudioNode", "AudioParam",
+    "AudioBuffer", "AudioContext", "AudioContextState", "AudioDestinationNode",
+    "AudioNode", "AudioParam", "BaseAudioContext",
     "GainNode", "OscillatorNode", "OscillatorType",
     "HtmlMediaElement", "HtmlAudioElement", "HtmlVideoElement", "Location", "CssStyleDeclaration",
     "HtmlCollection", "Node",

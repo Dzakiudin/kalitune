@@ -1,0 +1,1801 @@
+//! Halaman `/studio/:id`: editor not interaktif dengan kanvas High-DPI, undo/redo,
+//! pintasan keyboard, simpan dengan deteksi konflik 409, dan gelombang audio.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    rc::Rc,
+};
+
+use gloo_net::http::Request;
+use kalitune_core::{
+    AudioKind, Song,
+    edit::{Doc, lanes},
+};
+use leptos::{html, prelude::*, task::spawn_local};
+use leptos_router::hooks::{use_navigate, use_params_map, use_query_map};
+use wasm_bindgen::{JsCast, closure::Closure};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{
+    AddEventListenerOptions, AudioBuffer, AudioContext, BeforeUnloadEvent,
+    CanvasRenderingContext2d, Element, Event, EventTarget, HtmlCanvasElement, HtmlElement,
+    KeyboardEvent, PointerEvent, ResizeObserver, WheelEvent,
+};
+
+use super::{
+    MSG_EMPTY_TAB, WindowListener, draw, format_bpm,
+    keys::{EdKey, editor_key, ignores_editor_key_target},
+    prevent_window_file_drop, studio_error_message,
+    timeline::{
+        Hit, LEFT_GUTTER_PX, MAX_PX_PER_BEAT, MIN_PX_PER_BEAT, RULER_HEIGHT_PX, View, Waveform,
+        hit_note, peaks, snap,
+    },
+};
+use crate::{api, errors::ApiError, fmt::bilah_label};
+
+/// Skala zoom bawaan (piksel per ketukan).
+const DEFAULT_PX_PER_BEAT: f64 = 80.0;
+
+/// Grid bawaan editor (1/4 ketukan).
+const DEFAULT_GRID: f64 = 0.25;
+
+/// Jumlah ember gelombang audio per detik (maks 200.000 ember per lagu).
+const WAVEFORM_BUCKETS_PER_SEC: f64 = 200.0;
+const MAX_WAVEFORM_BUCKETS: usize = 200_000;
+
+/// Pilihan grid ketukan yang tersedia di bilah atas.
+const GRID_OPTIONS: &[(&str, &str)] = &[
+    ("1", "1"),
+    ("0.5", "1/2"),
+    ("0.25", "1/4"),
+    ("0.125", "1/8"),
+    ("0.0625", "1/16"),
+];
+
+/// Banner status di atas kanvas editor.
+#[derive(Clone, PartialEq, Eq)]
+enum EditorBanner {
+    Ok(String),
+    Err(String),
+    Conflict,
+}
+
+/// Status seretan pointer yang sedang berlangsung di kanvas.
+enum DragState {
+    Move {
+        pointer_id: i32,
+        start_x: f64,
+        start_y: f64,
+        start_beat: f64,
+        start_lane: usize,
+        orig_note_beat: f64,
+        d_beat: f64,
+        d_lane: i32,
+        moved: bool,
+        clicked_already_selected: Option<usize>,
+    },
+    Resize {
+        pointer_id: i32,
+        start_x: f64,
+        start_beat: f64,
+        orig_note_end: f64,
+        d_dur: f64,
+    },
+    Marquee {
+        pointer_id: i32,
+        start_x: f64,
+        start_y: f64,
+        cur_x: f64,
+        cur_y: f64,
+        initial_sel: BTreeSet<usize>,
+    },
+    Ruler {
+        pointer_id: i32,
+    },
+}
+
+impl DragState {
+    fn pointer_id(&self) -> i32 {
+        match self {
+            DragState::Move { pointer_id, .. }
+            | DragState::Resize { pointer_id, .. }
+            | DragState::Marquee { pointer_id, .. }
+            | DragState::Ruler { pointer_id } => *pointer_id,
+        }
+    }
+}
+
+/// Sinyal reaktif ringan yang disinkronkan dari `EditorRt` ke UI Leptos.
+#[derive(Clone, Copy)]
+struct EditorUi {
+    title: RwSignal<String>,
+    artist: RwSignal<String>,
+    dirty: RwSignal<bool>,
+    can_undo: RwSignal<bool>,
+    can_redo: RwSignal<bool>,
+    note_count: RwSignal<usize>,
+    sel_count: RwSignal<usize>,
+    playhead: RwSignal<f64>,
+    bpm: RwSignal<f64>,
+    keys: RwSignal<u8>,
+    scroll_beat: RwSignal<f64>,
+    scroll_max: RwSignal<f64>,
+    zoom_pct: RwSignal<u32>,
+}
+
+/// State runtime editor (tidak reaktif per-frame; kanvas digambar lewat rAF tergabung).
+struct EditorRt {
+    doc: Doc,
+    lane_pitches: Vec<u8>,
+    view: View,
+    grid: f64,
+    playhead: f64,
+    waveform: Option<(Vec<(f32, f32)>, f64)>,
+    waveform_key: Option<(AudioKind, String)>,
+    waveform_gen: u64,
+    edit_gen: u64,
+    drag: Option<DragState>,
+    cursor: &'static str,
+    canvas: Option<HtmlCanvasElement>,
+    ctx: Option<CanvasRenderingContext2d>,
+    css_w: f64,
+    css_h: f64,
+    dpr: f64,
+    raf_pending: bool,
+    raf_id: Option<i32>,
+    raf_cb: Option<Closure<dyn FnMut(f64)>>,
+    observer: Option<(ResizeObserver, Closure<dyn FnMut()>)>,
+    alive: Rc<Cell<bool>>,
+}
+
+type SharedRt = Rc<RefCell<EditorRt>>;
+
+impl EditorRt {
+    fn new(song: Song) -> EditorRt {
+        let lane_pitches = lanes(song.keys);
+        let lane_count = lane_pitches.len();
+        EditorRt {
+            doc: Doc::new(song),
+            lane_pitches,
+            view: View {
+                beat0: 0.0,
+                px_per_beat: DEFAULT_PX_PER_BEAT,
+                lane_h: 28.0,
+                top: RULER_HEIGHT_PX,
+                left: LEFT_GUTTER_PX,
+                lanes: lane_count,
+            },
+            grid: DEFAULT_GRID,
+            playhead: 0.0,
+            waveform: None,
+            waveform_key: None,
+            waveform_gen: 0,
+            edit_gen: 0,
+            drag: None,
+            cursor: "default",
+            canvas: None,
+            ctx: None,
+            css_w: 0.0,
+            css_h: 0.0,
+            dpr: 1.0,
+            raf_pending: false,
+            raf_id: None,
+            raf_cb: None,
+            observer: None,
+            alive: Rc::new(Cell::new(true)),
+        }
+    }
+
+    fn cleanup(&mut self) {
+        self.alive.set(false);
+        if let (Some(win), Some(id)) = (web_sys::window(), self.raf_id.take()) {
+            let _ = win.cancel_animation_frame(id);
+        }
+        self.raf_pending = false;
+        self.raf_cb = None;
+        if let Some((obs, _)) = self.observer.take() {
+            obs.disconnect();
+        }
+        self.drag = None;
+        self.canvas = None;
+        self.ctx = None;
+    }
+
+    fn update_lane_height(&mut self) {
+        let count = self.lane_pitches.len();
+        self.view.lanes = count;
+        if count > 0 && self.css_h > self.view.top {
+            self.view.lane_h = ((self.css_h - self.view.top) / count as f64).clamp(20.0, 44.0);
+        }
+    }
+
+    fn resize_canvas(&mut self) {
+        let Some(canvas) = self.canvas.as_ref() else {
+            return;
+        };
+        let rect = canvas.get_bounding_client_rect();
+        let css_w = rect.width().max(1.0);
+        let css_h = rect.height().max(1.0);
+        let dpr = web_sys::window()
+            .map(|w| w.device_pixel_ratio())
+            .filter(|&d| d.is_finite() && d > 0.0)
+            .unwrap_or(1.0);
+
+        let phys_w = (css_w * dpr).round().max(1.0) as u32;
+        let phys_h = (css_h * dpr).round().max(1.0) as u32;
+        if canvas.width() != phys_w {
+            canvas.set_width(phys_w);
+        }
+        if canvas.height() != phys_h {
+            canvas.set_height(phys_h);
+        }
+        self.css_w = css_w;
+        self.css_h = css_h;
+        self.dpr = dpr;
+        self.update_lane_height();
+    }
+
+    fn set_cursor(&mut self, cursor: &'static str) {
+        if self.cursor == cursor {
+            return;
+        }
+        self.cursor = cursor;
+        if let Some(canvas) = self.canvas.as_ref() {
+            let _ = HtmlElement::style(canvas).set_property("cursor", cursor);
+        }
+    }
+
+    fn hover_cursor(&self, x: f64, y: f64) -> &'static str {
+        if x < self.view.left {
+            return "default";
+        }
+        if y < self.view.top {
+            return "pointer";
+        }
+        match hit_note(&self.doc.song.notes, &self.lane_pitches, &self.view, x, y) {
+            Some((_, Hit::RightEdge)) => "ew-resize",
+            Some((_, Hit::Body)) => "grab",
+            None if self.view.lane_at(y).is_some() => "crosshair",
+            None => "default",
+        }
+    }
+
+    fn song_end_beat(&self) -> f64 {
+        let last_note = self
+            .doc
+            .song
+            .notes
+            .iter()
+            .map(|n| n.beat + n.dur.max(0.0))
+            .fold(0.0f64, f64::max);
+        let last_sec = self
+            .doc
+            .song
+            .sections
+            .iter()
+            .map(|s| s.beat)
+            .fold(0.0f64, f64::max);
+        last_note
+            .max(last_sec)
+            .max(self.playhead)
+            .max(self.view.beat0)
+            + 16.0
+    }
+
+    fn render(&mut self) {
+        let Some(ctx) = self.ctx.as_ref() else {
+            return;
+        };
+        if self.css_w <= 0.0 || self.css_h <= 0.0 {
+            return;
+        }
+        let _ = ctx.set_transform(self.dpr, 0.0, 0.0, self.dpr, 0.0, 0.0);
+
+        let wf = self.waveform.as_ref().map(|(buckets, spb)| Waveform {
+            buckets: buckets.as_slice(),
+            sec_per_bucket: *spb,
+        });
+
+        match &self.drag {
+            Some(DragState::Move { d_beat, d_lane, .. }) if *d_beat != 0.0 || *d_lane != 0 => {
+                let mut preview = Doc::new(self.doc.song.clone());
+                preview.sel = self.doc.sel.clone();
+                preview.move_sel(*d_beat, *d_lane);
+                draw::draw(
+                    ctx,
+                    &self.view,
+                    &preview.song,
+                    &preview.sel,
+                    wf,
+                    self.grid,
+                    self.playhead,
+                    self.css_w,
+                    self.css_h,
+                );
+            }
+            Some(DragState::Resize { d_dur, .. }) if *d_dur != 0.0 => {
+                let mut preview = Doc::new(self.doc.song.clone());
+                preview.sel = self.doc.sel.clone();
+                preview.resize_sel(*d_dur, self.grid);
+                draw::draw(
+                    ctx,
+                    &self.view,
+                    &preview.song,
+                    &preview.sel,
+                    wf,
+                    self.grid,
+                    self.playhead,
+                    self.css_w,
+                    self.css_h,
+                );
+            }
+            _ => {
+                draw::draw(
+                    ctx,
+                    &self.view,
+                    &self.doc.song,
+                    &self.doc.sel,
+                    wf,
+                    self.grid,
+                    self.playhead,
+                    self.css_w,
+                    self.css_h,
+                );
+            }
+        }
+
+        if let Some(DragState::Marquee {
+            start_x,
+            start_y,
+            cur_x,
+            cur_y,
+            ..
+        }) = &self.drag
+        {
+            let x0 = start_x.min(*cur_x);
+            let y0 = start_y.min(*cur_y);
+            let rw = (cur_x - start_x).abs();
+            let rh = (cur_y - start_y).abs();
+            let body_w = (self.css_w - self.view.left).max(0.0);
+            let body_h = (self.css_h - self.view.top).max(0.0);
+            ctx.save();
+            ctx.begin_path();
+            ctx.rect(self.view.left, self.view.top, body_w, body_h);
+            ctx.clip();
+            ctx.set_fill_style_str("rgba(255,210,63,0.16)");
+            ctx.fill_rect(x0, y0, rw, rh);
+            ctx.set_stroke_style_str("#ffd23f");
+            ctx.set_line_width(1.5);
+            let dash = js_sys::Array::of2(&4.0.into(), &3.0.into());
+            let _ = ctx.set_line_dash(&dash);
+            ctx.stroke_rect(x0 + 0.5, y0 + 0.5, rw, rh);
+            ctx.restore();
+        }
+    }
+}
+
+/// Penjaga RAII pembersihan `EditorRt` saat komponen editor di-unmount.
+struct EditorCleanup(SharedRt);
+
+impl Drop for EditorCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut rt) = self.0.try_borrow_mut() {
+            rt.cleanup();
+        }
+    }
+}
+
+/// Pendengar event non-passive (diperlukan untuk `wheel` dengan `prevent_default()`).
+struct NonPassiveListener {
+    target: EventTarget,
+    name: &'static str,
+    cb: Closure<dyn FnMut(Event)>,
+}
+
+impl NonPassiveListener {
+    fn add(
+        target: EventTarget,
+        name: &'static str,
+        f: impl FnMut(Event) + 'static,
+    ) -> NonPassiveListener {
+        let cb = Closure::<dyn FnMut(Event)>::new(f);
+        let opts = AddEventListenerOptions::new();
+        opts.set_passive(false);
+        if let Err(e) = target.add_event_listener_with_callback_and_add_event_listener_options(
+            name,
+            cb.as_ref().unchecked_ref(),
+            &opts,
+        ) {
+            leptos::logging::error!("gagal pasang listener {name}: {e:?}");
+        }
+        NonPassiveListener { target, name, cb }
+    }
+}
+
+impl Drop for NonPassiveListener {
+    fn drop(&mut self) {
+        let _ = self
+            .target
+            .remove_event_listener_with_callback(self.name, self.cb.as_ref().unchecked_ref());
+    }
+}
+
+fn schedule_draw(shared: &SharedRt) {
+    let mut rt = shared.borrow_mut();
+    if rt.raf_pending || !rt.alive.get() {
+        return;
+    }
+    rt.raf_pending = true;
+    if rt.raf_cb.is_none() {
+        let sh = Rc::clone(shared);
+        rt.raf_cb = Some(Closure::new(move |_ts: f64| {
+            let mut rt = sh.borrow_mut();
+            rt.raf_pending = false;
+            rt.raf_id = None;
+            if !rt.alive.get() {
+                return;
+            }
+            rt.render();
+        }));
+    }
+    if let (Some(win), Some(cb)) = (web_sys::window(), rt.raf_cb.as_ref()) {
+        match win.request_animation_frame(cb.as_ref().unchecked_ref()) {
+            Ok(id) => rt.raf_id = Some(id),
+            Err(_) => rt.raf_pending = false,
+        }
+    } else {
+        rt.raf_pending = false;
+    }
+}
+
+fn sync_ui(rt: &EditorRt, ui: EditorUi) {
+    if ui.title.get_untracked() != rt.doc.song.title {
+        ui.title.set(rt.doc.song.title.clone());
+    }
+    if ui.artist.get_untracked() != rt.doc.song.artist {
+        ui.artist.set(rt.doc.song.artist.clone());
+    }
+    let dirty = rt.doc.dirty();
+    if ui.dirty.get_untracked() != dirty {
+        ui.dirty.set(dirty);
+    }
+    let can_undo = rt.doc.can_undo();
+    if ui.can_undo.get_untracked() != can_undo {
+        ui.can_undo.set(can_undo);
+    }
+    let can_redo = rt.doc.can_redo();
+    if ui.can_redo.get_untracked() != can_redo {
+        ui.can_redo.set(can_redo);
+    }
+    let note_count = rt.doc.song.notes.len();
+    if ui.note_count.get_untracked() != note_count {
+        ui.note_count.set(note_count);
+    }
+    let sel_count = rt.doc.sel.len();
+    if ui.sel_count.get_untracked() != sel_count {
+        ui.sel_count.set(sel_count);
+    }
+    if (ui.playhead.get_untracked() - rt.playhead).abs() > 1e-6 {
+        ui.playhead.set(rt.playhead);
+    }
+    if (ui.bpm.get_untracked() - rt.doc.song.bpm).abs() > 1e-6 {
+        ui.bpm.set(rt.doc.song.bpm);
+    }
+    if ui.keys.get_untracked() != rt.doc.song.keys {
+        ui.keys.set(rt.doc.song.keys);
+    }
+    let beat0 = rt.view.beat0.max(0.0);
+    if (ui.scroll_beat.get_untracked() - beat0).abs() > 0.05 {
+        ui.scroll_beat.set(beat0);
+    }
+    let max_b = rt.song_end_beat();
+    if (ui.scroll_max.get_untracked() - max_b).abs() > 0.5 {
+        ui.scroll_max.set(max_b);
+    }
+    let pct = ((rt.view.px_per_beat / DEFAULT_PX_PER_BEAT) * 100.0).round() as u32;
+    if ui.zoom_pct.get_untracked() != pct {
+        ui.zoom_pct.set(pct);
+    }
+}
+
+fn lane_clamped(view: &View, y: f64) -> usize {
+    if view.lanes == 0 || !view.lane_h.is_finite() || view.lane_h <= 0.0 {
+        return 0;
+    }
+    let row = ((y - view.top) / view.lane_h).floor() as isize;
+    let clamped_row = row.clamp(0, (view.lanes - 1) as isize) as usize;
+    view.lanes - 1 - clamped_row
+}
+
+fn marquee_pitch_range(view: &View, lane_pitches: &[u8], y0: f64, y1: f64) -> Option<(u8, u8)> {
+    if lane_pitches.is_empty() || !view.lane_h.is_finite() || view.lane_h <= 0.0 {
+        return None;
+    }
+    let (ylo, yhi) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+    let mut min_p = u8::MAX;
+    let mut max_p = 0u8;
+    let mut any = false;
+    for (lane, &pitch) in lane_pitches.iter().enumerate() {
+        let top = view.lane_y(lane);
+        let bot = top + view.lane_h;
+        if bot >= ylo && top <= yhi {
+            min_p = min_p.min(pitch);
+            max_p = max_p.max(pitch);
+            any = true;
+        }
+    }
+    any.then_some((min_p, max_p))
+}
+
+fn canvas_coords(canvas: &HtmlCanvasElement, client_x: f64, client_y: f64) -> (f64, f64) {
+    let rect = canvas.get_bounding_client_rect();
+    (client_x - rect.left(), client_y - rect.top())
+}
+
+fn blur_active() {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+        .and_then(|e| e.dyn_into::<HtmlElement>().ok())
+    {
+        let _ = el.blur();
+    }
+}
+
+fn pick_waveform_track(song: &Song) -> Option<(AudioKind, String)> {
+    song.audio
+        .iter()
+        .find(|t| t.kind == AudioKind::Backing)
+        .or_else(|| song.audio.first())
+        .map(|t| (t.kind, t.file.clone()))
+}
+
+fn start_waveform_load(shared: &SharedRt) {
+    let (song_id, track_key, gen_id, alive) = {
+        let mut rt = shared.borrow_mut();
+        let next_key = pick_waveform_track(&rt.doc.song);
+        if next_key == rt.waveform_key {
+            return;
+        }
+        rt.waveform_key = next_key.clone();
+        rt.waveform = None;
+        rt.waveform_gen = rt.waveform_gen.wrapping_add(1);
+        let Some(key) = next_key else {
+            return;
+        };
+        (
+            rt.doc.song.id.clone(),
+            key,
+            rt.waveform_gen,
+            Rc::clone(&rt.alive),
+        )
+    };
+
+    let sh = Rc::clone(shared);
+    spawn_local(async move {
+        let url = api::audio_url(&song_id, track_key.0);
+        let decoded = fetch_and_decode_peaks(&url).await;
+        if !alive.get() {
+            return;
+        }
+        match decoded {
+            Ok((buckets, sec_per_bucket)) => {
+                let mut changed = false;
+                {
+                    let mut rt = sh.borrow_mut();
+                    if rt.waveform_gen == gen_id {
+                        rt.waveform = Some((buckets, sec_per_bucket));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    schedule_draw(&sh);
+                }
+            }
+            Err(msg) => {
+                leptos::logging::warn!("gelombang audio dilewati ({url}): {msg}");
+            }
+        }
+    });
+}
+
+async fn fetch_and_decode_peaks(url: &str) -> Result<(Vec<(f32, f32)>, f64), String> {
+    let resp = Request::get(url)
+        .send()
+        .await
+        .map_err(|e| format!("gagal unduh audio: {e}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let bytes = resp
+        .binary()
+        .await
+        .map_err(|e| format!("gagal baca biner: {e}"))?;
+    if bytes.is_empty() {
+        return Err("audio kosong".into());
+    }
+
+    let arr = js_sys::Uint8Array::from(bytes.as_slice());
+    let ctx = AudioContext::new().map_err(|e| format!("AudioContext gagal: {e:?}"))?;
+    let promise = ctx
+        .decode_audio_data(&arr.buffer())
+        .map_err(|e| format!("decode_audio_data gagal: {e:?}"))?;
+    let val = JsFuture::from(promise).await;
+    let _ = ctx.close();
+
+    let buf: AudioBuffer = val
+        .map_err(|e| format!("dekode audio gagal: {e:?}"))?
+        .dyn_into()
+        .map_err(|_| "hasil dekode bukan AudioBuffer".to_string())?;
+    let dur = buf.duration();
+    if !dur.is_finite() || dur <= 0.0 {
+        return Err("durasi audio tidak valid".into());
+    }
+    let samples = buf
+        .get_channel_data(0)
+        .map_err(|e| format!("gagal baca kanal 0: {e:?}"))?;
+    let buckets = ((dur * WAVEFORM_BUCKETS_PER_SEC).ceil() as usize).clamp(1, MAX_WAVEFORM_BUCKETS);
+    let sec_per_bucket = dur / buckets as f64;
+    Ok((peaks(&samples, buckets), sec_per_bucket))
+}
+
+async fn save_song_now(
+    shared: SharedRt,
+    ui: EditorUi,
+    saving: RwSignal<bool>,
+    banner: RwSignal<Option<EditorBanner>>,
+) -> bool {
+    if saving.get_untracked() {
+        return false;
+    }
+    let (song_snapshot, sent_gen) = {
+        let rt = shared.borrow();
+        (rt.doc.song.clone(), rt.edit_gen)
+    };
+    if song_snapshot.title.trim().is_empty() {
+        banner.set(Some(EditorBanner::Err("Judul wajib diisi.".to_string())));
+        return false;
+    }
+    saving.set(true);
+    banner.set(None);
+
+    match api::put_song(&song_snapshot).await {
+        Ok(saved) => {
+            {
+                let mut rt = shared.borrow_mut();
+                rt.doc.set_server_state(saved.rev, saved.audio.clone());
+                if rt.edit_gen == sent_gen {
+                    rt.doc.mark_saved();
+                }
+                sync_ui(&rt, ui);
+            }
+            saving.set(false);
+            banner.set(Some(EditorBanner::Ok("Lagu tersimpan.".to_string())));
+            schedule_draw(&shared);
+            true
+        }
+        Err(ApiError::Status(409, _)) => {
+            saving.set(false);
+            banner.set(Some(EditorBanner::Conflict));
+            false
+        }
+        Err(e) => {
+            saving.set(false);
+            banner.set(Some(EditorBanner::Err(studio_error_message(&e))));
+            false
+        }
+    }
+}
+
+/// Badan halaman `/studio/:id` (desktop). Dipanggil dari `StudioEditor` di `studio/mod.rs`.
+#[component]
+pub fn StudioEditorBody() -> impl IntoView {
+    let params = use_params_map();
+    let query = use_query_map();
+    let navigate = use_navigate();
+
+    // Cegah file drop nyasar di halaman editor agar browser tidak berpindah halaman.
+    let _drop_guard = StoredValue::new_local(prevent_window_file_drop());
+
+    let attempt = RwSignal::new(0u32);
+    let song = LocalResource::new(move || {
+        attempt.get();
+        let id = params.get().get("id").unwrap_or_default();
+        async move { api::get_song(&id).await }
+    });
+    let empty_tab_initial = move || query.get().get("kosong").as_deref() == Some("1");
+
+    view! {
+        <Suspense fallback=|| view! {
+            <div class="st-editor">
+                <header class="bar st-bar st-ed-bar">
+                    <h1>"KaliTune Studio"</h1>
+                </header>
+                <main class="wrap state">"Memuat lagu…"</main>
+            </div>
+        }>
+            {move || {
+                song.get().map(|res| match res {
+                    Ok(s) => view! {
+                        <EditorWorkspace song=s empty_tab_initial=empty_tab_initial()/>
+                    }.into_any(),
+                    Err(e) => {
+                        let nav = navigate.clone();
+                        view! {
+                            <div class="st-editor">
+                                <header class="bar st-bar st-ed-bar">
+                                    <button
+                                        type="button"
+                                        class="btn small"
+                                        on:click=move |_| nav("/studio", Default::default())
+                                    >"← Kembali"</button>
+                                    <h1>"KaliTune Studio"</h1>
+                                </header>
+                                <main class="st-wrap">
+                                    <section class="st-card state">
+                                        <p class="st-error">{studio_error_message(&e)}</p>
+                                        <button
+                                            type="button"
+                                            class="btn small"
+                                            on:click=move |_| attempt.update(|n| *n += 1)
+                                        >"Coba lagi"</button>
+                                    </section>
+                                </main>
+                            </div>
+                        }.into_any()
+                    }
+                })
+            }}
+        </Suspense>
+    }
+}
+
+#[component]
+fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
+    let navigate = use_navigate();
+    let song_id = song.id.clone();
+
+    let ui = EditorUi {
+        title: RwSignal::new(song.title.clone()),
+        artist: RwSignal::new(song.artist.clone()),
+        dirty: RwSignal::new(false),
+        can_undo: RwSignal::new(false),
+        can_redo: RwSignal::new(false),
+        note_count: RwSignal::new(song.notes.len()),
+        sel_count: RwSignal::new(0),
+        playhead: RwSignal::new(0.0),
+        bpm: RwSignal::new(song.bpm),
+        keys: RwSignal::new(song.keys),
+        scroll_beat: RwSignal::new(0.0),
+        scroll_max: RwSignal::new(32.0),
+        zoom_pct: RwSignal::new(100),
+    };
+
+    let grid_val = RwSignal::new("0.25".to_string());
+    let saving = RwSignal::new(false);
+    let reloading = RwSignal::new(false);
+    let sending_phone = RwSignal::new(false);
+    let banner = RwSignal::new(Option::<EditorBanner>::None);
+    let show_empty_notice = RwSignal::new(empty_tab_initial);
+    let confirm_leave = RwSignal::new(false);
+
+    let shared: SharedRt = Rc::new(RefCell::new(EditorRt::new(song)));
+    {
+        let rt = shared.borrow();
+        sync_ui(&rt, ui);
+    }
+    let shared_sv = StoredValue::new_local(Rc::clone(&shared));
+    let _cleanup = StoredValue::new_local(EditorCleanup(Rc::clone(&shared)));
+
+    // Muat gelombang audio di latar belakang (non-blocking)
+    start_waveform_load(&shared);
+
+    let canvas_ref = NodeRef::<html::Canvas>::new();
+    let stage_ref = NodeRef::<html::Div>::new();
+    let wheel_guard: StoredValue<Option<NonPassiveListener>, LocalStorage> =
+        StoredValue::new_local(None);
+
+    // Pasang kanvas, ResizeObserver, dan listener roda non-passive saat mount.
+    {
+        let sh = Rc::clone(&shared);
+        Effect::new(move |_| {
+            let Some(canvas) = canvas_ref.get() else {
+                return;
+            };
+            let Some(stage) = stage_ref.get() else {
+                return;
+            };
+            let ctx = canvas
+                .get_context("2d")
+                .ok()
+                .flatten()
+                .and_then(|c| c.dyn_into::<CanvasRenderingContext2d>().ok());
+            {
+                let mut rt = sh.borrow_mut();
+                if rt.canvas.is_some() {
+                    return;
+                }
+                rt.canvas = Some(canvas.clone());
+                rt.ctx = ctx;
+                rt.resize_canvas();
+                sync_ui(&rt, ui);
+            }
+            schedule_draw(&sh);
+
+            // ResizeObserver pada pembungkus kanvas
+            let sh_obs = Rc::clone(&sh);
+            let cb = Closure::<dyn FnMut()>::new(move || {
+                {
+                    let mut rt = sh_obs.borrow_mut();
+                    rt.resize_canvas();
+                }
+                schedule_draw(&sh_obs);
+            });
+            if let Ok(obs) = ResizeObserver::new(cb.as_ref().unchecked_ref()) {
+                let stage_el: &Element = stage.as_ref();
+                obs.observe(stage_el);
+                sh.borrow_mut().observer = Some((obs, cb));
+            }
+
+            // Roda: gulir horizontal; Ctrl+roda: zoom di kursor (non-passive agar prevent_default bekerja)
+            let sh_wheel = Rc::clone(&sh);
+            let canvas_for_wheel = canvas.clone();
+            let target: EventTarget = canvas.into();
+            let wl = NonPassiveListener::add(target, "wheel", move |ev: Event| {
+                let Ok(wev) = ev.dyn_into::<WheelEvent>() else {
+                    return;
+                };
+                wev.prevent_default();
+                let (x, _) = canvas_coords(
+                    &canvas_for_wheel,
+                    f64::from(wev.client_x()),
+                    f64::from(wev.client_y()),
+                );
+                {
+                    let mut rt = sh_wheel.borrow_mut();
+                    if wev.ctrl_key() || wev.meta_key() {
+                        let factor = (-wev.delta_y() * 0.0025).exp().clamp(0.5, 2.0);
+                        let anchor_x = x.max(rt.view.left);
+                        rt.view.zoom_at(anchor_x, factor);
+                        if rt.view.beat0 < 0.0 {
+                            rt.view.beat0 = 0.0;
+                        }
+                    } else {
+                        let dx = wev.delta_x();
+                        let dy = wev.delta_y();
+                        let delta_px = if dx.abs() > dy.abs() { dx } else { dy + dx };
+                        if rt.view.px_per_beat > 0.0 {
+                            rt.view.beat0 =
+                                (rt.view.beat0 + delta_px / rt.view.px_per_beat).max(0.0);
+                        }
+                    }
+                    sync_ui(&rt, ui);
+                }
+                schedule_draw(&sh_wheel);
+            });
+            wheel_guard.set_value(Some(wl));
+        });
+    }
+
+    // `beforeunload` aktif hanya saat ada perubahan belum disimpan.
+    if let Some(win) = web_sys::window() {
+        let target: EventTarget = win.into();
+        let before_unload = WindowListener::add(target, "beforeunload", move |ev: Event| {
+            if ui.dirty.get_untracked() {
+                ev.prevent_default();
+                if let Ok(bue) = ev.dyn_into::<BeforeUnloadEvent>() {
+                    bue.set_return_value("");
+                }
+            }
+        });
+        let _keep_bu = StoredValue::new_local(before_unload);
+    }
+
+    // Listener keyboard global (diabaikan saat fokus berada di input/textarea/select).
+    if let Some(win) = web_sys::window() {
+        let sh_key = Rc::clone(&shared);
+        let target: EventTarget = win.into();
+        let key_listener = WindowListener::add(target, "keydown", move |ev: Event| {
+            let Ok(kev) = ev.dyn_into::<KeyboardEvent>() else {
+                return;
+            };
+            if kev.alt_key() {
+                return;
+            }
+            if let Some(el) = kev.target().and_then(|t| t.dyn_into::<Element>().ok())
+                && ignores_editor_key_target(&el.tag_name())
+            {
+                return;
+            }
+            let Some(action) = editor_key(
+                &kev.key(),
+                kev.ctrl_key() || kev.meta_key(),
+                kev.shift_key(),
+            ) else {
+                return;
+            };
+            kev.prevent_default();
+
+            match action {
+                EdKey::Save => {
+                    if ui.dirty.get_untracked() && !saving.get_untracked() {
+                        let sh = Rc::clone(&sh_key);
+                        spawn_local(async move {
+                            let _ = save_song_now(sh, ui, saving, banner).await;
+                        });
+                    }
+                }
+                EdKey::PlayPause => {
+                    // Task 8: pemutaran Studio (Spasi)
+                }
+                EdKey::Undo => {
+                    let changed = {
+                        let mut rt = sh_key.borrow_mut();
+                        let ok = rt.doc.undo();
+                        if ok {
+                            rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                            sync_ui(&rt, ui);
+                        }
+                        ok
+                    };
+                    if changed {
+                        schedule_draw(&sh_key);
+                    }
+                }
+                EdKey::Redo => {
+                    let changed = {
+                        let mut rt = sh_key.borrow_mut();
+                        let ok = rt.doc.redo();
+                        if ok {
+                            rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                            sync_ui(&rt, ui);
+                        }
+                        ok
+                    };
+                    if changed {
+                        schedule_draw(&sh_key);
+                    }
+                }
+                EdKey::Delete => {
+                    {
+                        let mut rt = sh_key.borrow_mut();
+                        rt.doc.delete_sel();
+                        rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                        sync_ui(&rt, ui);
+                    }
+                    schedule_draw(&sh_key);
+                }
+                EdKey::SelectAll => {
+                    {
+                        let mut rt = sh_key.borrow_mut();
+                        rt.doc.select_all();
+                        sync_ui(&rt, ui);
+                    }
+                    schedule_draw(&sh_key);
+                }
+                EdKey::OctaveUp | EdKey::OctaveDown => {
+                    let dir = if action == EdKey::OctaveUp { 1 } else { -1 };
+                    let rejected = {
+                        let mut rt = sh_key.borrow_mut();
+                        let rej = rt.doc.octave_sel(dir);
+                        rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                        sync_ui(&rt, ui);
+                        rej
+                    };
+                    if rejected > 0 {
+                        let arah = if dir > 0 { "dinaikkan" } else { "diturunkan" };
+                        banner.set(Some(EditorBanner::Ok(format!(
+                            "{rejected} not tidak bisa {arah} satu oktaf (keluar jangkauan bilah)."
+                        ))));
+                    }
+                    schedule_draw(&sh_key);
+                }
+                EdKey::Up => {
+                    {
+                        let mut rt = sh_key.borrow_mut();
+                        rt.doc.move_sel(0.0, 1);
+                        rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                        sync_ui(&rt, ui);
+                    }
+                    schedule_draw(&sh_key);
+                }
+                EdKey::Down => {
+                    {
+                        let mut rt = sh_key.borrow_mut();
+                        rt.doc.move_sel(0.0, -1);
+                        rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                        sync_ui(&rt, ui);
+                    }
+                    schedule_draw(&sh_key);
+                }
+                EdKey::Left => {
+                    {
+                        let mut rt = sh_key.borrow_mut();
+                        let g = rt.grid;
+                        rt.doc.move_sel(-g, 0);
+                        rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                        sync_ui(&rt, ui);
+                    }
+                    schedule_draw(&sh_key);
+                }
+                EdKey::Right => {
+                    {
+                        let mut rt = sh_key.borrow_mut();
+                        let g = rt.grid;
+                        rt.doc.move_sel(g, 0);
+                        rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                        sync_ui(&rt, ui);
+                    }
+                    schedule_draw(&sh_key);
+                }
+            }
+        });
+        let _keep_keys = StoredValue::new_local(key_listener);
+    }
+
+    // Event pointer kanvas: klik ruang kosong (tambah not), klik not (pilih), seret pindah/resize/kotak seleksi, klik penggaris.
+    let on_pointer_down = {
+        let sh = Rc::clone(&shared);
+        move |ev: PointerEvent| {
+            if ev.button() != 0 {
+                return;
+            }
+            blur_active();
+            let Some(canvas) = canvas_ref.get() else {
+                return;
+            };
+            let (x, y) = canvas_coords(&canvas, f64::from(ev.client_x()), f64::from(ev.client_y()));
+            let shift = ev.shift_key();
+            let pid = ev.pointer_id();
+            let mut need_capture = false;
+            let mut need_draw = false;
+
+            {
+                let mut rt = sh.borrow_mut();
+                if x < rt.view.left {
+                    return;
+                }
+                if y < rt.view.top {
+                    rt.playhead = rt.view.beat_at(x).max(0.0);
+                    rt.drag = Some(DragState::Ruler { pointer_id: pid });
+                    rt.set_cursor("ew-resize");
+                    need_capture = true;
+                    need_draw = true;
+                    sync_ui(&rt, ui);
+                } else {
+                    let hit = hit_note(&rt.doc.song.notes, &rt.lane_pitches, &rt.view, x, y);
+                    match hit {
+                        Some((idx, Hit::RightEdge)) => {
+                            if !rt.doc.sel.contains(&idx) {
+                                rt.doc.select(idx, shift);
+                            }
+                            if let Some(n) = rt.doc.song.notes.get(idx) {
+                                let orig_end = n.beat + n.dur.max(0.0);
+                                let start_beat = rt.view.beat_at(x);
+                                rt.drag = Some(DragState::Resize {
+                                    pointer_id: pid,
+                                    start_x: x,
+                                    start_beat,
+                                    orig_note_end: orig_end,
+                                    d_dur: 0.0,
+                                });
+                                rt.set_cursor("ew-resize");
+                                need_capture = true;
+                            }
+                            need_draw = true;
+                            sync_ui(&rt, ui);
+                        }
+                        Some((idx, Hit::Body)) => {
+                            let orig_note_beat = rt.doc.song.notes.get(idx).map_or(0.0, |n| n.beat);
+                            let note_pitch = rt.doc.song.notes.get(idx).map_or(0, |n| n.pitch);
+                            let start_lane = rt
+                                .lane_pitches
+                                .iter()
+                                .position(|&p| p == note_pitch)
+                                .unwrap_or_else(|| lane_clamped(&rt.view, y));
+                            let start_beat = rt.view.beat_at(x);
+
+                            if shift {
+                                rt.doc.select(idx, true);
+                                if rt.doc.sel.contains(&idx) {
+                                    rt.drag = Some(DragState::Move {
+                                        pointer_id: pid,
+                                        start_x: x,
+                                        start_y: y,
+                                        start_beat,
+                                        start_lane,
+                                        orig_note_beat,
+                                        d_beat: 0.0,
+                                        d_lane: 0,
+                                        moved: false,
+                                        clicked_already_selected: None,
+                                    });
+                                    rt.set_cursor("grabbing");
+                                    need_capture = true;
+                                }
+                            } else {
+                                let already = rt.doc.sel.contains(&idx);
+                                if !already {
+                                    rt.doc.select(idx, false);
+                                }
+                                let narrow = if already && rt.doc.sel.len() > 1 {
+                                    Some(idx)
+                                } else {
+                                    None
+                                };
+                                rt.drag = Some(DragState::Move {
+                                    pointer_id: pid,
+                                    start_x: x,
+                                    start_y: y,
+                                    start_beat,
+                                    start_lane,
+                                    orig_note_beat,
+                                    d_beat: 0.0,
+                                    d_lane: 0,
+                                    moved: false,
+                                    clicked_already_selected: narrow,
+                                });
+                                rt.set_cursor("grabbing");
+                                need_capture = true;
+                            }
+                            need_draw = true;
+                            sync_ui(&rt, ui);
+                        }
+                        None => {
+                            if shift {
+                                let initial_sel = rt.doc.sel.clone();
+                                rt.drag = Some(DragState::Marquee {
+                                    pointer_id: pid,
+                                    start_x: x,
+                                    start_y: y,
+                                    cur_x: x,
+                                    cur_y: y,
+                                    initial_sel,
+                                });
+                                rt.set_cursor("crosshair");
+                                need_capture = true;
+                                need_draw = true;
+                            } else if let Some(lane) = rt.view.lane_at(y)
+                                && let Some(&pitch) = rt.lane_pitches.get(lane)
+                            {
+                                let beat = snap(rt.view.beat_at(x), rt.grid).max(0.0);
+                                let dur = rt.grid;
+                                rt.doc.add_note(beat, pitch, dur);
+                                rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                                need_draw = true;
+                                sync_ui(&rt, ui);
+                            } else if !rt.doc.sel.is_empty() {
+                                rt.doc.clear_sel();
+                                need_draw = true;
+                                sync_ui(&rt, ui);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if need_capture {
+                let _ = canvas.set_pointer_capture(pid);
+            }
+            if need_draw {
+                schedule_draw(&sh);
+            }
+        }
+    };
+
+    let on_pointer_move = {
+        let sh = Rc::clone(&shared);
+        move |ev: PointerEvent| {
+            let Some(canvas) = canvas_ref.get() else {
+                return;
+            };
+            let (x, y) = canvas_coords(&canvas, f64::from(ev.client_x()), f64::from(ev.client_y()));
+            let mut need_draw = false;
+
+            {
+                let mut rt = sh.borrow_mut();
+                if rt.drag.is_none() {
+                    let cur = rt.hover_cursor(x, y);
+                    rt.set_cursor(cur);
+                    return;
+                }
+
+                let view = rt.view;
+                let grid = rt.grid;
+                match rt.drag.as_mut() {
+                    Some(DragState::Ruler { .. }) => {
+                        let next = view.beat_at(x).max(0.0);
+                        if (next - rt.playhead).abs() > 1e-6 {
+                            rt.playhead = next;
+                            sync_ui(&rt, ui);
+                            need_draw = true;
+                        }
+                    }
+                    Some(DragState::Move {
+                        start_x,
+                        start_y,
+                        start_beat,
+                        start_lane,
+                        orig_note_beat,
+                        d_beat,
+                        d_lane,
+                        moved,
+                        ..
+                    }) => {
+                        if !*moved && (x - *start_x).hypot(y - *start_y) >= 3.0 {
+                            *moved = true;
+                        }
+                        if *moved {
+                            let raw_d_beat = view.beat_at(x) - *start_beat;
+                            let mut next_db =
+                                snap(*orig_note_beat + raw_d_beat, grid) - *orig_note_beat;
+                            if next_db.abs() < 1e-9 {
+                                next_db = 0.0;
+                            }
+                            let cur_lane = lane_clamped(&view, y);
+                            let next_dl = cur_lane as i32 - *start_lane as i32;
+                            if (next_db - *d_beat).abs() > 1e-9 || next_dl != *d_lane {
+                                *d_beat = next_db;
+                                *d_lane = next_dl;
+                                need_draw = true;
+                            }
+                        }
+                    }
+                    Some(DragState::Resize {
+                        start_x,
+                        start_beat,
+                        orig_note_end,
+                        d_dur,
+                        ..
+                    }) => {
+                        if (x - *start_x).abs() >= 2.0 {
+                            let raw_d_beat = view.beat_at(x) - *start_beat;
+                            let mut next_dd =
+                                snap(*orig_note_end + raw_d_beat, grid) - *orig_note_end;
+                            if next_dd.abs() < 1e-9 {
+                                next_dd = 0.0;
+                            }
+                            if (next_dd - *d_dur).abs() > 1e-9 {
+                                *d_dur = next_dd;
+                                need_draw = true;
+                            }
+                        }
+                    }
+                    Some(DragState::Marquee {
+                        start_x,
+                        start_y,
+                        cur_x,
+                        cur_y,
+                        initial_sel,
+                        ..
+                    }) => {
+                        *cur_x = x;
+                        *cur_y = y;
+                        let sx = *start_x;
+                        let sy = *start_y;
+                        let init = initial_sel.clone();
+                        let b0 = view.beat_at(sx);
+                        let b1 = view.beat_at(x);
+                        let pitches = marquee_pitch_range(&view, &rt.lane_pitches, sy, y);
+                        rt.doc.sel = init;
+                        if let Some((p0, p1)) = pitches {
+                            rt.doc.select_rect(b0, b1, p0, p1, true);
+                        }
+                        sync_ui(&rt, ui);
+                        need_draw = true;
+                    }
+                    None => {}
+                }
+            }
+
+            if need_draw {
+                schedule_draw(&sh);
+            }
+        }
+    };
+
+    let finish_drag = {
+        let sh = Rc::clone(&shared);
+        move |ev: PointerEvent, commit: bool| {
+            let canvas = canvas_ref.get();
+            {
+                let mut rt = sh.borrow_mut();
+                let Some(drag) = rt.drag.take() else {
+                    return;
+                };
+                if let Some(c) = canvas.as_ref() {
+                    let _ = c.release_pointer_capture(drag.pointer_id());
+                }
+                match drag {
+                    DragState::Move {
+                        d_beat,
+                        d_lane,
+                        moved,
+                        clicked_already_selected,
+                        ..
+                    } => {
+                        if commit {
+                            if d_beat != 0.0 || d_lane != 0 {
+                                rt.doc.move_sel(d_beat, d_lane);
+                                rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                            } else if let Some(idx) = clicked_already_selected
+                                && !moved
+                            {
+                                rt.doc.select(idx, false);
+                            }
+                        }
+                    }
+                    DragState::Resize { d_dur, .. } => {
+                        if commit && d_dur != 0.0 {
+                            let g = rt.grid;
+                            rt.doc.resize_sel(d_dur, g);
+                            rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                        }
+                    }
+                    DragState::Marquee { initial_sel, .. } => {
+                        if !commit {
+                            rt.doc.sel = initial_sel;
+                        }
+                    }
+                    DragState::Ruler { .. } => {}
+                }
+                if let Some(c) = canvas.as_ref() {
+                    let (x, y) =
+                        canvas_coords(c, f64::from(ev.client_x()), f64::from(ev.client_y()));
+                    let cur = rt.hover_cursor(x, y);
+                    rt.set_cursor(cur);
+                } else {
+                    rt.set_cursor("default");
+                }
+                sync_ui(&rt, ui);
+            }
+            schedule_draw(&sh);
+        }
+    };
+
+    let on_pointer_up = {
+        let f = finish_drag.clone();
+        move |ev: PointerEvent| f(ev, true)
+    };
+    let on_pointer_cancel = move |ev: PointerEvent| finish_drag(ev, false);
+
+    // Aksi bilah atas
+    let on_back = {
+        let nav = navigate.clone();
+        move |_| {
+            if ui.dirty.get_untracked() {
+                confirm_leave.set(true);
+            } else {
+                nav("/studio", Default::default());
+            }
+        }
+    };
+
+    let on_confirm_leave = {
+        let nav = navigate.clone();
+        move |_| {
+            confirm_leave.set(false);
+            ui.dirty.set(false);
+            nav("/studio", Default::default());
+        }
+    };
+
+    let on_title_input = {
+        let sh = Rc::clone(&shared);
+        move |ev: Event| {
+            let val = event_target_value(&ev);
+            ui.title.set(val.clone());
+            let mut rt = sh.borrow_mut();
+            rt.doc.set_meta(|s| s.title = val);
+            rt.edit_gen = rt.edit_gen.wrapping_add(1);
+            sync_ui(&rt, ui);
+        }
+    };
+
+    let on_artist_input = {
+        let sh = Rc::clone(&shared);
+        move |ev: Event| {
+            let val = event_target_value(&ev);
+            ui.artist.set(val.clone());
+            let mut rt = sh.borrow_mut();
+            rt.doc.set_meta(|s| s.artist = val);
+            rt.edit_gen = rt.edit_gen.wrapping_add(1);
+            sync_ui(&rt, ui);
+        }
+    };
+
+    let on_grid_change = {
+        let sh = Rc::clone(&shared);
+        move |ev: Event| {
+            let raw = event_target_value(&ev);
+            if let Ok(g) = raw.parse::<f64>()
+                && g.is_finite()
+                && g > 0.0
+            {
+                grid_val.set(raw);
+                sh.borrow_mut().grid = g;
+                schedule_draw(&sh);
+            }
+            blur_active();
+        }
+    };
+
+    let on_undo = {
+        let sh = Rc::clone(&shared);
+        move |_| {
+            blur_active();
+            let changed = {
+                let mut rt = sh.borrow_mut();
+                let ok = rt.doc.undo();
+                if ok {
+                    rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                    sync_ui(&rt, ui);
+                }
+                ok
+            };
+            if changed {
+                schedule_draw(&sh);
+            }
+        }
+    };
+
+    let on_redo = {
+        let sh = Rc::clone(&shared);
+        move |_| {
+            blur_active();
+            let changed = {
+                let mut rt = sh.borrow_mut();
+                let ok = rt.doc.redo();
+                if ok {
+                    rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                    sync_ui(&rt, ui);
+                }
+                ok
+            };
+            if changed {
+                schedule_draw(&sh);
+            }
+        }
+    };
+
+    let on_save = {
+        let sh = Rc::clone(&shared);
+        move |_| {
+            blur_active();
+            let sh = Rc::clone(&sh);
+            spawn_local(async move {
+                let _ = save_song_now(sh, ui, saving, banner).await;
+            });
+        }
+    };
+
+    let on_play_phone = {
+        let sh = Rc::clone(&shared);
+        move |_| {
+            blur_active();
+            if saving.get_untracked() || sending_phone.get_untracked() {
+                return;
+            }
+            let sh = Rc::clone(&sh);
+            sending_phone.set(true);
+            spawn_local(async move {
+                if sh.borrow().doc.dirty()
+                    && !save_song_now(Rc::clone(&sh), ui, saving, banner).await
+                {
+                    sending_phone.set(false);
+                    return;
+                }
+                let (id, title) = {
+                    let rt = sh.borrow();
+                    (rt.doc.song.id.clone(), rt.doc.song.title.clone())
+                };
+                match api::play_on_phone(&id).await {
+                    Ok(()) => banner.set(Some(EditorBanner::Ok(format!(
+                        "Mengirim \"{title}\" ke HP."
+                    )))),
+                    Err(e) => banner.set(Some(EditorBanner::Err(studio_error_message(&e)))),
+                }
+                sending_phone.set(false);
+            });
+        }
+    };
+
+    let on_reload_discard = {
+        let id = song_id.clone();
+        move |_| {
+            if reloading.get_untracked() {
+                return;
+            }
+            reloading.set(true);
+            let sh = shared_sv.with_value(Rc::clone);
+            let id = id.clone();
+            spawn_local(async move {
+                match api::get_song(&id).await {
+                    Ok(fresh) => {
+                        {
+                            let mut rt = sh.borrow_mut();
+                            rt.lane_pitches = lanes(fresh.keys);
+                            rt.doc = Doc::new(fresh);
+                            rt.edit_gen = rt.edit_gen.wrapping_add(1);
+                            rt.drag = None;
+                            rt.update_lane_height();
+                            sync_ui(&rt, ui);
+                        }
+                        banner.set(Some(EditorBanner::Ok(
+                            "Lagu dimuat ulang dari server.".to_string(),
+                        )));
+                        start_waveform_load(&sh);
+                        schedule_draw(&sh);
+                    }
+                    Err(e) => {
+                        banner.set(Some(EditorBanner::Err(studio_error_message(&e))));
+                    }
+                }
+                reloading.set(false);
+            });
+        }
+    };
+
+    let on_scroll_input = {
+        let sh = Rc::clone(&shared);
+        move |ev: Event| {
+            if let Ok(b) = event_target_value(&ev).parse::<f64>()
+                && b.is_finite()
+            {
+                {
+                    let mut rt = sh.borrow_mut();
+                    rt.view.beat0 = b.max(0.0);
+                    ui.scroll_beat.set(rt.view.beat0);
+                }
+                schedule_draw(&sh);
+            }
+        }
+    };
+
+    let zoom_by = {
+        let sh = Rc::clone(&shared);
+        move |factor: f64| {
+            blur_active();
+            {
+                let mut rt = sh.borrow_mut();
+                let center_x = rt.view.left + ((rt.css_w - rt.view.left).max(0.0)) * 0.5;
+                rt.view.zoom_at(center_x, factor);
+                rt.view.px_per_beat = rt.view.px_per_beat.clamp(MIN_PX_PER_BEAT, MAX_PX_PER_BEAT);
+                if rt.view.beat0 < 0.0 {
+                    rt.view.beat0 = 0.0;
+                }
+                sync_ui(&rt, ui);
+            }
+            schedule_draw(&sh);
+        }
+    };
+
+    let on_zoom_out = {
+        let z = zoom_by.clone();
+        move |_| z(1.0 / 1.25)
+    };
+    let on_zoom_in = move |_| zoom_by(1.25);
+
+    view! {
+        <div class="st-editor">
+            <header class="bar st-bar st-ed-bar">
+                <div class="st-ed-left">
+                    <button
+                        type="button"
+                        class="btn small"
+                        on:click=on_back
+                    >"← Kembali"</button>
+                    <input
+                        type="text"
+                        class="st-ed-title"
+                        aria-label="Judul lagu"
+                        placeholder="Judul lagu"
+                        prop:value=move || ui.title.get()
+                        on:input=on_title_input
+                    />
+                    <input
+                        type="text"
+                        class="st-ed-artist"
+                        aria-label="Artis"
+                        placeholder="Artis"
+                        prop:value=move || ui.artist.get()
+                        on:input=on_artist_input
+                    />
+                </div>
+
+                <div class="st-ed-right">
+                    <label class="st-ed-grid">
+                        <span>"Grid"</span>
+                        <select
+                            aria-label="Grid ketukan"
+                            prop:value=move || grid_val.get()
+                            on:change=on_grid_change
+                        >
+                            {GRID_OPTIONS.iter().map(|&(val, label)| view! {
+                                <option value=val>{label}</option>
+                            }).collect_view()}
+                        </select>
+                    </label>
+
+                    <button
+                        type="button"
+                        class="btn small"
+                        title="Urungkan (Ctrl+Z)"
+                        prop:disabled=move || !ui.can_undo.get()
+                        on:click=on_undo
+                    >"Urungkan"</button>
+
+                    <button
+                        type="button"
+                        class="btn small"
+                        title="Ulangi (Ctrl+Y / Ctrl+Shift+Z)"
+                        prop:disabled=move || !ui.can_redo.get()
+                        on:click=on_redo
+                    >"Ulangi"</button>
+
+                    <button
+                        type="button"
+                        class="btn small st-btn-primary"
+                        title="Simpan (Ctrl+S)"
+                        prop:disabled=move || !ui.dirty.get() || saving.get()
+                        on:click=on_save
+                    >
+                        {move || if saving.get() { "Menyimpan…" } else { "Simpan" }}
+                    </button>
+
+                    <button
+                        type="button"
+                        class="btn small"
+                        prop:disabled=move || saving.get() || sending_phone.get()
+                        on:click=on_play_phone
+                    >
+                        {move || if sending_phone.get() { "Mengirim…" } else { "Coba di HP" }}
+                    </button>
+                </div>
+            </header>
+
+            {move || show_empty_notice.get().then(|| view! {
+                <div class="st-ed-banners">
+                    <div class="st-banner st-banner-ok" role="status">
+                        <span>{MSG_EMPTY_TAB}</span>
+                        <button
+                            type="button"
+                            class="st-banner-close"
+                            aria-label="Tutup pesan"
+                            on:click=move |_| show_empty_notice.set(false)
+                        >"×"</button>
+                    </div>
+                </div>
+            })}
+
+            {move || banner.get().map(|b| match b {
+                EditorBanner::Ok(msg) => view! {
+                    <div class="st-ed-banners">
+                        <div class="st-banner st-banner-ok" role="status">
+                            <span>{msg}</span>
+                            <button
+                                type="button"
+                                class="st-banner-close"
+                                aria-label="Tutup pesan"
+                                on:click=move |_| banner.set(None)
+                            >"×"</button>
+                        </div>
+                    </div>
+                }.into_any(),
+                EditorBanner::Err(msg) => view! {
+                    <div class="st-ed-banners">
+                        <div class="st-banner st-banner-err" role="alert">
+                            <span>{msg}</span>
+                            <button
+                                type="button"
+                                class="st-banner-close"
+                                aria-label="Tutup pesan"
+                                on:click=move |_| banner.set(None)
+                            >"×"</button>
+                        </div>
+                    </div>
+                }.into_any(),
+                EditorBanner::Conflict => view! {
+                    <div class="st-ed-banners">
+                        <div class="st-banner st-banner-err" role="alert">
+                            <span>"Lagu sudah diubah di tempat lain. Muat ulang dulu."</span>
+                            <div class="st-banner-acts">
+                                <button
+                                    type="button"
+                                    class="btn small st-btn-danger"
+                                    prop:disabled=move || reloading.get()
+                                    on:click=on_reload_discard.clone()
+                                >
+                                    {move || if reloading.get() {
+                                        "Memuat ulang…"
+                                    } else {
+                                        "Muat ulang (buang perubahan)"
+                                    }}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="st-banner-close"
+                                    aria-label="Tutup pesan"
+                                    on:click=move |_| banner.set(None)
+                                >"×"</button>
+                            </div>
+                        </div>
+                    </div>
+                }.into_any(),
+            })}
+
+            <div class="st-ed-stage" node_ref=stage_ref>
+                <canvas
+                    class="st-ed-canvas"
+                    node_ref=canvas_ref
+                    on:pointerdown=on_pointer_down
+                    on:pointermove=on_pointer_move
+                    on:pointerup=on_pointer_up
+                    on:pointercancel=on_pointer_cancel
+                />
+            </div>
+
+            <footer class="st-ed-foot">
+                <div class="st-ed-meta">
+                    <span class="st-num">{move || format!("{} BPM", format_bpm(ui.bpm.get()))}</span>
+                    <span>"·"</span>
+                    <span>{move || bilah_label(ui.keys.get())}</span>
+                    <span>"·"</span>
+                    <span class="st-num">{move || format!("{} not", ui.note_count.get())}</span>
+                    <span>"·"</span>
+                    <span class="st-num">{move || format!("{} dipilih", ui.sel_count.get())}</span>
+                    <span>"·"</span>
+                    <span class="st-num">{move || format!("Ketukan {:.2}", ui.playhead.get())}</span>
+                </div>
+
+                <div class="st-ed-nav">
+                    <input
+                        type="range"
+                        class="st-ed-scroll"
+                        aria-label="Gulir lini waktu"
+                        min="0"
+                        max=move || format!("{:.1}", ui.scroll_max.get())
+                        step="0.25"
+                        prop:value=move || format!("{:.2}", ui.scroll_beat.get())
+                        on:input=on_scroll_input
+                        on:change=move |_| blur_active()
+                    />
+                    <button
+                        type="button"
+                        class="btn small st-ed-zoom-btn"
+                        aria-label="Perkecil zoom"
+                        on:click=on_zoom_out
+                    >"−"</button>
+                    <span class="st-num st-ed-zoom-pct">{move || format!("{}%", ui.zoom_pct.get())}</span>
+                    <button
+                        type="button"
+                        class="btn small st-ed-zoom-btn"
+                        aria-label="Perbesar zoom"
+                        on:click=on_zoom_in
+                    >"+"</button>
+                </div>
+            </footer>
+
+            {move || confirm_leave.get().then(|| view! {
+                <div class="st-modal-backdrop" role="dialog" aria-modal="true">
+                    <div class="st-modal">
+                        <h3>"Perubahan belum disimpan"</h3>
+                        <p>"Buang perubahan yang belum disimpan?"</p>
+                        <div class="st-modal-acts">
+                            <button
+                                type="button"
+                                class="btn small"
+                                on:click=move |_| confirm_leave.set(false)
+                            >"Batal"</button>
+                            <button
+                                type="button"
+                                class="btn small st-btn-danger"
+                                on:click=on_confirm_leave.clone()
+                            >"Buang & kembali"</button>
+                        </div>
+                    </div>
+                </div>
+            })}
+        </div>
+    }
+}

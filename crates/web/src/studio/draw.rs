@@ -174,6 +174,14 @@ fn draw_grid(ctx: &Ctx, view: &View, grid: f64, w: f64, h: f64) {
 
 /// Gambar seluruh kanvas lini waktu editor Studio.
 ///
+/// # Kontrak High-DPI & Koordinat
+/// Pemanggil (editor) bertanggung jawab atas ukuran fisik kanvas:
+/// - Saat mount dan resize, atur `canvas.width = round(css_w * dpr)` dan
+///   `canvas.height = round(css_h * dpr)`.
+/// - Panggil `ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0)` sebelum setiap pemanggilan `draw`.
+/// - Berikan `w` dan `h` dalam piksel CSS, serta pastikan `view.lanes == lanes(song.keys).len()`.
+///
+/// # Parameter lain
 /// - `sel`: himpunan indeks not terpilih (langsung menerima `&doc.sel` dari `kalitune_core::edit::Doc`).
 /// - `peaks`: puncak gelombang audio opsional beserta `sec_per_bucket` untuk memetakan ember ke waktu;
 ///   posisi x dihitung dari `audio_beat(t, song.offset_sec, 0.0, song.bpm)`.
