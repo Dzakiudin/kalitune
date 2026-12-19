@@ -18,8 +18,14 @@ use crate::library::{LibError, Library, valid_id};
 
 const MAX_AUDIO_BYTES: usize = 50 * 1024 * 1024;
 
+/// Router dengan port bawaan 8080 (untuk `/api/info`).
 pub fn app(lib: Arc<Library>) -> Router {
+    app_with_port(lib, 8080)
+}
+
+pub fn app_with_port(lib: Arc<Library>, port: u16) -> Router {
     Router::new()
+        .route("/api/info", get(move || info(port)))
         .route("/api/songs", get(list_songs).post(create_song))
         .route("/api/songs/{id}", get(get_song).put(put_song).delete(delete_song))
         .route(
@@ -28,7 +34,14 @@ pub fn app(lib: Arc<Library>) -> Router {
                 .post(upload_audio)
                 .layer(DefaultBodyLimit::max(MAX_AUDIO_BYTES)),
         )
+        .fallback(crate::assets::fallback)
         .with_state(lib)
+}
+
+async fn info(port: u16) -> Json<serde_json::Value> {
+    let urls = crate::net::lan_urls(port);
+    let main = urls.first().cloned().unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+    Json(json!({ "urls": urls, "qr_svg": crate::net::qr_svg(&main) }))
 }
 
 struct ApiError(StatusCode, String);

@@ -203,3 +203,34 @@ async fn seeding_only_when_no_subfolders() {
     let lib = Library::open(root).unwrap();
     assert!(lib.list().is_empty());
 }
+
+#[tokio::test]
+async fn info_has_urls() {
+    let (_d, app) = setup();
+    let (st, body) = send(&app, get("/api/info")).await;
+    assert_eq!(st, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert!(v["urls"].is_array());
+    assert!(v["qr_svg"].as_str().unwrap().starts_with("<svg"));
+}
+
+#[tokio::test]
+async fn spa_fallback() {
+    let (_d, app) = setup();
+    let res = app.clone().oneshot(get("/latihan/twinkle")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let ct = res.headers()[header::CONTENT_TYPE].to_str().unwrap().to_string();
+    assert!(ct.starts_with("text/html"), "content-type: {ct}");
+}
+
+#[tokio::test]
+async fn api_not_swallowed() {
+    let (_d, app) = setup();
+    let res = app.clone().oneshot(get("/api/tidak-ada")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let ct = res.headers()[header::CONTENT_TYPE].to_str().unwrap().to_string();
+    assert!(!ct.starts_with("text/html"));
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"], "tidak ditemukan");
+}
