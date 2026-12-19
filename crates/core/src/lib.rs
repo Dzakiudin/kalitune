@@ -1,6 +1,7 @@
 pub mod calib;
 pub mod layout;
 pub mod player;
+pub mod presets;
 pub mod song;
 pub mod tab;
 

@@ -1,0 +1,314 @@
+//! Perpustakaan lagu di disk: satu folder per lagu berisi `song.json` dan audio.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use kalitune_core::presets::presets;
+use kalitune_core::tab::parse_tab;
+use kalitune_core::{AudioKind, AudioTrack, Song, SongSummary};
+
+const SONG_FILE: &str = "song.json";
+const AUDIO_EXTS: [&str; 4] = ["mp3", "m4a", "wav", "ogg"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibError {
+    BadId,
+    NotFound,
+    Invalid(String),
+    Io(String),
+}
+
+impl fmt::Display for LibError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LibError::BadId => write!(f, "id lagu tidak valid"),
+            LibError::NotFound => write!(f, "tidak ditemukan"),
+            LibError::Invalid(why) => write!(f, "{why}"),
+            LibError::Io(e) => write!(f, "kesalahan disk: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LibError {}
+
+impl From<io::Error> for LibError {
+    fn from(e: io::Error) -> Self {
+        if e.kind() == io::ErrorKind::NotFound {
+            LibError::NotFound
+        } else {
+            LibError::Io(e.to_string())
+        }
+    }
+}
+
+/// `[a-z0-9-]{1,64}`.
+pub fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Huruf kecil ASCII; rangkaian non-alfanumerik jadi satu `-`; maks 64; kosong -> `lagu`.
+pub fn slug(title: &str) -> String {
+    slug_max(title, 64)
+}
+
+fn slug_max(title: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut pending_dash = false;
+    for c in title.chars() {
+        if c.is_ascii_alphanumeric() {
+            if pending_dash && !out.is_empty() {
+                out.push('-');
+            }
+            pending_dash = false;
+            out.push(c.to_ascii_lowercase());
+        } else {
+            pending_dash = true;
+        }
+    }
+    out.truncate(max);
+    let out = out.trim_end_matches('-');
+    if out.is_empty() { "lagu".into() } else { out.into() }
+}
+
+fn kind_name(kind: AudioKind) -> &'static str {
+    match kind {
+        AudioKind::Original => "original",
+        AudioKind::Backing => "backing",
+    }
+}
+
+/// Nama file audio yang sah: `original|backing` + `.` + ekstensi yang didukung.
+fn valid_audio_file(kind: AudioKind, file: &str) -> bool {
+    file.strip_prefix(kind_name(kind))
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|ext| AUDIO_EXTS.contains(&ext))
+}
+
+fn validate(song: &Song) -> Result<(), LibError> {
+    let bad = |why: &str| Err(LibError::Invalid(why.to_string()));
+    if !valid_id(&song.id) {
+        return Err(LibError::BadId);
+    }
+    if song.format != kalitune_core::FORMAT {
+        return bad("format harus 1");
+    }
+    if !(song.bpm >= 20.0 && song.bpm <= 300.0) {
+        return bad("bpm harus 20-300");
+    }
+    if song.keys != 10 && song.keys != 17 {
+        return bad("keys harus 10 atau 17");
+    }
+    if !song.offset_sec.is_finite() {
+        return bad("offset_sec harus bilangan terhingga");
+    }
+    for n in &song.notes {
+        if !n.beat.is_finite() || n.beat < 0.0 {
+            return bad("beat not harus terhingga dan >= 0");
+        }
+        if !n.dur.is_finite() || n.dur <= 0.0 {
+            return bad("dur not harus terhingga dan > 0");
+        }
+    }
+    for t in &song.audio {
+        if !valid_audio_file(t.kind, &t.file) {
+            return bad("nama file audio tidak valid");
+        }
+    }
+    Ok(())
+}
+
+pub struct Library {
+    root: PathBuf,
+    write_lock: Mutex<()>,
+}
+
+impl Library {
+    /// Membuat folder jika perlu. Jika belum ada subfolder sama sekali, isi dengan presets.
+    pub fn open(root: PathBuf) -> io::Result<Library> {
+        fs::create_dir_all(&root)?;
+        let lib = Library {
+            root,
+            write_lock: Mutex::new(()),
+        };
+        let mut has_dirs = false;
+        for entry in fs::read_dir(&lib.root)? {
+            if entry?.file_type()?.is_dir() {
+                has_dirs = true;
+                break;
+            }
+        }
+        if !has_dirs {
+            for song in presets() {
+                fs::create_dir_all(lib.root.join(&song.id))?;
+                lib.put(&song).map_err(io::Error::other)?;
+            }
+        }
+        Ok(lib)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn dir(&self, id: &str) -> Result<PathBuf, LibError> {
+        if valid_id(id) {
+            Ok(self.root.join(id))
+        } else {
+            Err(LibError::BadId)
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Lagu yang rusak atau folder asing dilewati (dengan log).
+    pub fn list(&self) -> Vec<SongSummary> {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            match self.get(&name) {
+                Ok(song) => out.push(SongSummary::from(&song)),
+                Err(e) => eprintln!("perpustakaan: melewati folder '{name}': {e}"),
+            }
+        }
+        out.sort_by_key(|s| s.title.to_lowercase());
+        out
+    }
+
+    pub fn get(&self, id: &str) -> Result<Song, LibError> {
+        let text = fs::read_to_string(self.dir(id)?.join(SONG_FILE))?;
+        let song = Song::from_json(&text).map_err(|e| LibError::Invalid(e.to_string()))?;
+        if song.id != id {
+            return Err(LibError::Invalid("id di song.json tidak cocok dengan folder".into()));
+        }
+        Ok(song)
+    }
+
+    pub fn put(&self, song: &Song) -> Result<(), LibError> {
+        validate(song)?;
+        let _guard = self.lock();
+        self.write_song(song)
+    }
+
+    fn write_song(&self, song: &Song) -> Result<(), LibError> {
+        let dir = self.dir(&song.id)?;
+        fs::create_dir_all(&dir)?;
+        let tmp = dir.join("song.json.tmp");
+        fs::write(&tmp, song.to_json())?;
+        fs::rename(&tmp, dir.join(SONG_FILE))?;
+        Ok(())
+    }
+
+    pub fn create_from_tab(&self, title: &str, tab: &str, bpm: f64, keys: u8) -> Result<Song, LibError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(LibError::Invalid("judul tidak boleh kosong".into()));
+        }
+        let parsed = parse_tab(tab, keys);
+        if parsed.notes.is_empty() {
+            return Err(LibError::Invalid("tab tidak berisi not yang bisa dimainkan".into()));
+        }
+        let mut song = Song::new("lagu", title, bpm, keys);
+        song.notes = parsed.notes;
+        let base = slug(title);
+        let _guard = self.lock();
+        for n in 1u32.. {
+            let id = if n == 1 {
+                base.clone()
+            } else {
+                let suffix = format!("-{n}");
+                let head = slug_max(&base, 64 - suffix.len());
+                format!("{head}{suffix}")
+            };
+            song.id = id;
+            validate(&song)?;
+            match fs::create_dir(self.dir(&song.id)?) {
+                Ok(()) => {
+                    if let Err(e) = self.write_song(&song) {
+                        let _ = fs::remove_dir_all(self.root.join(&song.id));
+                        return Err(e);
+                    }
+                    return Ok(song);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn delete(&self, id: &str) -> Result<(), LibError> {
+        let dir = self.dir(id)?;
+        let _guard = self.lock();
+        if !dir.join(SONG_FILE).is_file() {
+            return Err(LibError::NotFound);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    pub fn save_audio(&self, id: &str, kind: AudioKind, ext: &str, bytes: &[u8]) -> Result<Song, LibError> {
+        if !AUDIO_EXTS.contains(&ext) {
+            return Err(LibError::Invalid("ekstensi audio tidak didukung".into()));
+        }
+        let dir = self.dir(id)?;
+        let _guard = self.lock();
+        let mut song = self.get(id)?;
+        let file = format!("{}.{ext}", kind_name(kind));
+        let tmp = dir.join(format!("{file}.tmp"));
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, dir.join(&file))?;
+        for old in song.audio.iter().filter(|t| t.kind == kind && t.file != file) {
+            let _ = fs::remove_file(dir.join(&old.file));
+        }
+        song.audio.retain(|t| t.kind != kind);
+        song.audio.push(AudioTrack { kind, file });
+        self.write_song(&song)?;
+        Ok(song)
+    }
+
+    pub fn audio_path(&self, id: &str, kind: AudioKind) -> Result<PathBuf, LibError> {
+        let song = self.get(id)?;
+        let track = song.audio.iter().find(|t| t.kind == kind).ok_or(LibError::NotFound)?;
+        if !valid_audio_file(kind, &track.file) {
+            return Err(LibError::Invalid("nama file audio tidak valid".into()));
+        }
+        let path = self.dir(id)?.join(&track.file);
+        if path.is_file() { Ok(path) } else { Err(LibError::NotFound) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slug("Lagu Saya"), "lagu-saya");
+        assert_eq!(slug("  --Ode!! to   Joy (Beethoven) "), "ode-to-joy-beethoven");
+        assert_eq!(slug("日本語"), "lagu");
+        assert_eq!(slug(&"a".repeat(100)).len(), 64);
+        assert!(!slug(&format!("{} b", "a".repeat(63))).ends_with('-'));
+    }
+
+    #[test]
+    fn ids() {
+        assert!(valid_id("lagu-saya-2"));
+        for bad in ["", "A", "a_b", "..", "a/b", "a\\b", &"a".repeat(65)] {
+            assert!(!valid_id(bad), "{bad}");
+        }
+    }
+}
