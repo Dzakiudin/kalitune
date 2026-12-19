@@ -33,8 +33,12 @@ fn default_library() -> PathBuf {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let dir = cli.library.unwrap_or_else(default_library);
+    let ffmpeg = std::env::var_os("KALITUNE_FFMPEG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
     let lib = match Library::open(dir.clone()) {
-        Ok(l) => Arc::new(l),
+        Ok(l) => Arc::new(l.with_ffmpeg(ffmpeg)),
         Err(e) => {
             eprintln!("Gagal membuka perpustakaan {}: {e}", dir.display());
             return ExitCode::FAILURE;

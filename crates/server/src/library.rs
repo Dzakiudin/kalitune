@@ -17,6 +17,7 @@ const AUDIO_EXTS: [&str; 4] = ["mp3", "m4a", "wav", "ogg"];
 pub enum LibError {
     BadId,
     NotFound,
+    Conflict,
     Invalid(String),
     Io(String),
 }
@@ -26,6 +27,9 @@ impl fmt::Display for LibError {
         match self {
             LibError::BadId => write!(f, "id lagu tidak valid"),
             LibError::NotFound => write!(f, "tidak ditemukan"),
+            LibError::Conflict => {
+                write!(f, "Lagu sudah diubah di tempat lain. Muat ulang dulu.")
+            }
             LibError::Invalid(why) => write!(f, "{why}"),
             LibError::Io(e) => write!(f, "kesalahan disk: {e}"),
         }
@@ -130,16 +134,57 @@ fn validate(song: &Song) -> Result<(), LibError> {
             return bad("dur not harus terhingga dan > 0");
         }
     }
+    for s in &song.sections {
+        if !s.beat.is_finite() || s.beat < 0.0 {
+            return bad("beat bagian harus terhingga dan >= 0");
+        }
+    }
     for t in &song.audio {
         if !valid_audio_file(t.kind, &t.file) {
             return bad("nama file audio tidak valid");
+        }
+        if !(-12..=12).contains(&t.semitones) {
+            return bad("semitones harus -12..12");
         }
     }
     Ok(())
 }
 
+/// Tugas render pergeseran nada yang dijalankan di luar kunci perpustakaan.
+#[derive(Debug, Clone)]
+pub struct RenderJob {
+    pub kind: AudioKind,
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub semitones: i8,
+}
+
+/// Hasil persiapan `PUT /api/songs/{id}` sebelum render ffmpeg dan penulisan final.
+#[derive(Debug, Clone)]
+pub struct PreparedPut {
+    pub song: Song,
+    pub expected_rev: u64,
+    pub renders: Vec<RenderJob>,
+}
+
+fn delete_caches(dir: &Path, kind: AudioKind, keep: Option<&str>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if crate::pitch::is_shifted_cache(kind, name_str) && keep != Some(name_str) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub struct Library {
     root: PathBuf,
+    ffmpeg: PathBuf,
     write_lock: Mutex<()>,
 }
 
@@ -149,6 +194,7 @@ impl Library {
         fs::create_dir_all(&root)?;
         let lib = Library {
             root,
+            ffmpeg: PathBuf::from("ffmpeg"),
             write_lock: Mutex::new(()),
         };
         let mut has_dirs = false;
@@ -165,6 +211,16 @@ impl Library {
             }
         }
         Ok(lib)
+    }
+
+    /// Suntikkan path binary `ffmpeg` (bawaan: `"ffmpeg"` di PATH).
+    pub fn with_ffmpeg(mut self, ffmpeg: impl Into<PathBuf>) -> Self {
+        self.ffmpeg = ffmpeg.into();
+        self
+    }
+
+    pub fn ffmpeg(&self) -> &Path {
+        &self.ffmpeg
     }
 
     pub fn root(&self) -> &Path {
@@ -185,11 +241,28 @@ impl Library {
 
     /// Lagu yang rusak atau folder asing dilewati (dengan log).
     pub fn list(&self) -> Vec<SongSummary> {
-        let Ok(entries) = fs::read_dir(&self.root) else {
-            return Vec::new();
+        let entries = match fs::read_dir(&self.root) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!(
+                    "perpustakaan: gagal membaca folder '{}': {e}",
+                    self.root.display()
+                );
+                return Vec::new();
+            }
         };
         let mut out = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!(
+                        "perpustakaan: gagal membaca entri di '{}': {e}",
+                        self.root.display()
+                    );
+                    continue;
+                }
+            };
             if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
@@ -218,6 +291,85 @@ impl Library {
         validate(song)?;
         let _guard = self.lock();
         self.write_song(song)
+    }
+
+    /// Validasi, cek revisi awal, gabungkan daftar audio otoritatif, dan kumpulkan kerja render.
+    pub fn prepare_put(&self, mut incoming: Song) -> Result<PreparedPut, LibError> {
+        for t in &incoming.audio {
+            if !(-12..=12).contains(&t.semitones) {
+                return Err(LibError::Invalid("semitones harus -12..12".into()));
+            }
+        }
+        let stored = self.get(&incoming.id)?;
+        if incoming.rev != stored.rev {
+            return Err(LibError::Conflict);
+        }
+        let dir = self.dir(&incoming.id)?;
+        let mut renders = Vec::new();
+        let mut merged_audio = Vec::with_capacity(stored.audio.len());
+        for st in &stored.audio {
+            let semitones = incoming
+                .audio
+                .iter()
+                .find(|t| t.kind == st.kind)
+                .map_or(st.semitones, |t| t.semitones);
+            if semitones != st.semitones && semitones != 0 {
+                renders.push(RenderJob {
+                    kind: st.kind,
+                    src: dir.join(&st.file),
+                    dst: dir.join(crate::pitch::shifted_name(st.kind, semitones)),
+                    semitones,
+                });
+            }
+            merged_audio.push(AudioTrack {
+                kind: st.kind,
+                file: st.file.clone(),
+                semitones,
+            });
+        }
+        let expected_rev = incoming.rev;
+        incoming.audio = merged_audio;
+        validate(&incoming)?;
+        Ok(PreparedPut {
+            song: incoming,
+            expected_rev,
+            renders,
+        })
+    }
+
+    /// Ambil kunci, cek ulang revisi, simpan dengan `rev + 1`, dan bersihkan cache lama.
+    pub fn commit_put(
+        &self,
+        mut song: Song,
+        expected_rev: u64,
+        rendered: &[(AudioKind, PathBuf)],
+    ) -> Result<Song, LibError> {
+        validate(&song)?;
+        let dir = self.dir(&song.id)?;
+        let _guard = self.lock();
+        let current = self.get(&song.id)?;
+        if current.rev != expected_rev {
+            for (kind, path) in rendered {
+                let needed = current.audio.iter().any(|t| {
+                    t.kind == *kind
+                        && t.semitones != 0
+                        && dir.join(crate::pitch::shifted_name(t.kind, t.semitones)) == *path
+                });
+                if !needed {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            return Err(LibError::Conflict);
+        }
+        song.rev = current.rev.saturating_add(1);
+        song.sort_notes();
+        self.write_song(&song)?;
+        for track in &song.audio {
+            let keep = (track.semitones != 0)
+                .then(|| crate::pitch::shifted_name(track.kind, track.semitones));
+            delete_caches(&dir, track.kind, keep.as_deref());
+        }
+        Ok(song)
     }
 
     fn write_song(&self, song: &Song) -> Result<(), LibError> {
@@ -302,20 +454,47 @@ impl Library {
         let tmp = dir.join(format!("{file}.tmp"));
         fs::write(&tmp, bytes)?;
         fs::rename(&tmp, dir.join(&file))?;
-        for old in song
+        let old_files: Vec<String> = song
             .audio
             .iter()
             .filter(|t| t.kind == kind && t.file != file)
-        {
-            let _ = fs::remove_file(dir.join(&old.file));
-        }
+            .map(|t| t.file.clone())
+            .collect();
         song.audio.retain(|t| t.kind != kind);
         song.audio.push(AudioTrack {
             kind,
             file,
             semitones: 0,
         });
+        song.rev = song.rev.saturating_add(1);
         self.write_song(&song)?;
+        for old in old_files {
+            let _ = fs::remove_file(dir.join(old));
+        }
+        delete_caches(&dir, kind, None);
+        Ok(song)
+    }
+
+    pub fn delete_audio(&self, id: &str, kind: AudioKind) -> Result<Song, LibError> {
+        let dir = self.dir(id)?;
+        let _guard = self.lock();
+        let mut song = self.get(id)?;
+        let old_files: Vec<String> = song
+            .audio
+            .iter()
+            .filter(|t| t.kind == kind)
+            .map(|t| t.file.clone())
+            .collect();
+        if old_files.is_empty() {
+            return Err(LibError::NotFound);
+        }
+        song.audio.retain(|t| t.kind != kind);
+        song.rev = song.rev.saturating_add(1);
+        self.write_song(&song)?;
+        for old in old_files {
+            let _ = fs::remove_file(dir.join(old));
+        }
+        delete_caches(&dir, kind, None);
         Ok(song)
     }
 
@@ -329,7 +508,12 @@ impl Library {
         if !valid_audio_file(kind, &track.file) {
             return Err(LibError::Invalid("nama file audio tidak valid".into()));
         }
-        let path = self.dir(id)?.join(&track.file);
+        let file = if track.semitones != 0 {
+            crate::pitch::shifted_name(kind, track.semitones)
+        } else {
+            track.file.clone()
+        };
+        let path = self.dir(id)?.join(file);
         if path.is_file() {
             Ok(path)
         } else {

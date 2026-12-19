@@ -1,8 +1,10 @@
 //! Route REST `/api/*`.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -15,6 +17,7 @@ use tower::util::ServiceExt as _;
 use tower_http::services::ServeFile;
 
 use crate::library::{LibError, Library, valid_id};
+use crate::pitch::{self, PitchError};
 
 const MAX_AUDIO_BYTES: usize = 50 * 1024 * 1024;
 
@@ -35,6 +38,7 @@ pub fn app_with_port(lib: Arc<Library>, port: u16) -> Router {
             "/api/songs/{id}/audio/{kind}",
             get(get_audio)
                 .post(upload_audio)
+                .delete(delete_audio)
                 .layer(DefaultBodyLimit::max(MAX_AUDIO_BYTES)),
         )
         .fallback(crate::assets::fallback)
@@ -119,6 +123,7 @@ impl From<LibError> for ApiError {
         let status = match e {
             LibError::BadId => StatusCode::BAD_REQUEST,
             LibError::NotFound => StatusCode::NOT_FOUND,
+            LibError::Conflict => StatusCode::CONFLICT,
             LibError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
             LibError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -221,10 +226,40 @@ async fn put_song(
             "id di body harus sama dengan id di URL".into(),
         ));
     }
+    let prepared = run(Arc::clone(&lib), move |l| l.prepare_put(song)).await?;
+
+    let rendered = if prepared.renders.is_empty() {
+        Vec::new()
+    } else {
+        let ffmpeg = lib.ffmpeg().to_path_buf();
+        let renders = prepared.renders;
+        tokio::task::spawn_blocking(move || -> Result<Vec<(AudioKind, PathBuf)>, PitchError> {
+            let mut done = Vec::with_capacity(renders.len());
+            for job in renders {
+                if let Err(e) = pitch::render_with(&ffmpeg, &job.src, &job.dst, job.semitones) {
+                    for (_, path) in &done {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return Err(e);
+                }
+                done.push((job.kind, job.dst));
+            }
+            Ok(done)
+        })
+        .await
+        .map_err(|e| ApiError::from(LibError::Io(e.to_string())))?
+        .map_err(|e| {
+            ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Nada audio tidak bisa digeser: {e}"),
+            )
+        })?
+    };
+
+    let expected_rev = prepared.expected_rev;
+    let candidate = prepared.song;
     let saved = run(lib, move |l| {
-        l.get(&song.id)?;
-        l.put(&song)?;
-        Ok(song)
+        l.commit_put(candidate, expected_rev, &rendered)
     })
     .await?;
     Ok(Json(saved).into_response())
@@ -254,8 +289,18 @@ async fn upload_audio(
     State(lib): State<Arc<Library>>,
     Path((id, kind)): Path<(String, String)>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Response> {
+    let body = body.map_err(|rej| {
+        if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "File terlalu besar (maks 50 MB)".into(),
+            )
+        } else {
+            ApiError(rej.status(), rej.body_text())
+        }
+    })?;
     check_id(&id)?;
     let kind = parse_kind(&kind)?;
     let ext = headers
@@ -269,6 +314,16 @@ async fn upload_audio(
             )
         })?;
     let song = run(lib, move |l| l.save_audio(&id, kind, ext, &body)).await?;
+    Ok(Json(song).into_response())
+}
+
+async fn delete_audio(
+    State(lib): State<Arc<Library>>,
+    Path((id, kind)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    check_id(&id)?;
+    let kind = parse_kind(&kind)?;
+    let song = run(lib, move |l| l.delete_audio(&id, kind)).await?;
     Ok(Json(song).into_response())
 }
 

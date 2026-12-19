@@ -350,3 +350,381 @@ async fn foreign_host_is_rejected() {
         assert_eq!(send(&app, req).await.0, StatusCode::OK);
     }
 }
+
+/// Hasilkan file WAV PCM 16-bit mono 44100 Hz berisi gelombang sinus `freq_hz` selama 1 detik.
+fn sine_wav(freq_hz: f64) -> Vec<u8> {
+    let sample_rate: u32 = 44_100;
+    let num_samples: u32 = sample_rate;
+    let data_len: u32 = num_samples * 2;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..num_samples {
+        let t = f64::from(i) / f64::from(sample_rate);
+        let sample = ((2.0 * std::f64::consts::PI * freq_hz * t).sin() * 16_000.0) as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+#[tokio::test]
+async fn put_with_stale_rev_conflicts() {
+    let (_d, app) = setup();
+    let (st, body) = send(&app, get("/api/songs/twinkle")).await;
+    assert_eq!(st, StatusCode::OK);
+    let mut song: Song = serde_json::from_slice(&body).unwrap();
+    assert_eq!(song.rev, 0);
+
+    song.title = "Bintang Revisi 1".into();
+    let (st, body) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/twinkle",
+            &serde_json::to_value(&song).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let saved: Song = serde_json::from_slice(&body).unwrap();
+    assert_eq!(saved.rev, 1);
+
+    // PUT lagi dengan rev 0 yang sudah basi -> 409 dengan pesan persis.
+    song.title = "Bintang Basi".into();
+    let (st, body) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/twinkle",
+            &serde_json::to_value(&song).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        v["error"],
+        "Lagu sudah diubah di tempat lain. Muat ulang dulu."
+    );
+}
+
+#[tokio::test]
+async fn delete_audio_removes_track_and_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    let lib = Arc::new(Library::open(root.clone()).unwrap());
+    let app = kalitune_server::app(lib);
+
+    let (st, _) = send(
+        &app,
+        upload("/api/songs/twinkle/audio/backing", "audio/mpeg", 100),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(root.join("twinkle/backing.mp3").is_file());
+    // Simulasikan keberadaan file cache bergeser yang juga harus ikut terhapus.
+    let cache = root.join("twinkle/backing.shift+3.wav");
+    std::fs::write(&cache, b"cache").unwrap();
+
+    let (st, body) = send(
+        &app,
+        Request::delete("/api/songs/twinkle/audio/backing")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let song: Song = serde_json::from_slice(&body).unwrap();
+    assert!(song.audio.is_empty());
+    assert!(!root.join("twinkle/backing.mp3").exists());
+    assert!(!cache.exists());
+
+    // DELETE lagi -> 404
+    let (st, _) = send(
+        &app,
+        Request::delete("/api/songs/twinkle/audio/backing")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn put_rejects_out_of_range_semitones() {
+    let (_d, app) = setup();
+    let (st, body) = send(
+        &app,
+        upload("/api/songs/twinkle/audio/backing", "audio/wav", 64),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let base: Song = serde_json::from_slice(&body).unwrap();
+
+    for bad in [-13i8, 13i8] {
+        let mut s = base.clone();
+        s.audio[0].semitones = bad;
+        let (st, body) = send(
+            &app,
+            json_req(
+                "PUT",
+                "/api/songs/twinkle",
+                &serde_json::to_value(&s).unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "semitones={bad}");
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"], "semitones harus -12..12");
+    }
+}
+
+#[tokio::test]
+async fn put_ignores_invented_audio_tracks_and_filename_changes() {
+    let (_d, app) = setup();
+    let (st, body) = send(
+        &app,
+        upload("/api/songs/twinkle/audio/backing", "audio/wav", 64),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mut song: Song = serde_json::from_slice(&body).unwrap();
+    song.audio[0].file = "hacked.mp3".into();
+    song.audio.push(kalitune_core::AudioTrack {
+        kind: AudioKind::Original,
+        file: "original.mp3".into(),
+        semitones: 0,
+    });
+
+    let (st, body) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/twinkle",
+            &serde_json::to_value(&song).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let saved: Song = serde_json::from_slice(&body).unwrap();
+    assert_eq!(saved.audio.len(), 1);
+    assert_eq!(saved.audio[0].kind, AudioKind::Backing);
+    assert_eq!(saved.audio[0].file, "backing.wav");
+    assert_eq!(saved.audio[0].semitones, 0);
+}
+
+#[tokio::test]
+async fn pitch_shift_without_ffmpeg_is_422_and_keeps_song() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    let lib = Arc::new(
+        Library::open(root)
+            .unwrap()
+            .with_ffmpeg(r"C:\no\such\ffmpeg.exe"),
+    );
+    let app = kalitune_server::app(lib);
+
+    let orig_wav = sine_wav(440.0);
+    let req = Request::post("/api/songs/twinkle/audio/backing")
+        .header(header::CONTENT_TYPE, "audio/wav")
+        .body(Body::from(orig_wav.clone()))
+        .unwrap();
+    let (st, body) = send(&app, req).await;
+    assert_eq!(st, StatusCode::OK);
+    let mut song: Song = serde_json::from_slice(&body).unwrap();
+    let rev_before = song.rev;
+
+    song.audio[0].semitones = 2;
+    let (st, body) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/twinkle",
+            &serde_json::to_value(&song).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let err = v["error"].as_str().unwrap();
+    assert_eq!(err, "Nada audio tidak bisa digeser: ffmpeg tidak ditemukan");
+
+    let (st, body) = send(&app, get("/api/songs/twinkle")).await;
+    assert_eq!(st, StatusCode::OK);
+    let after: Song = serde_json::from_slice(&body).unwrap();
+    assert_eq!(after.audio[0].semitones, 0);
+    assert_eq!(after.rev, rev_before);
+
+    let (st, audio) = send(&app, get("/api/songs/twinkle/audio/backing")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(audio, orig_wav);
+}
+
+#[tokio::test]
+#[ignore = "membutuhkan ffmpeg dengan filter rubberband di PATH"]
+async fn pitch_shift_with_ffmpeg() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    let lib = Arc::new(Library::open(root.clone()).unwrap());
+    let app = kalitune_server::app(lib);
+
+    let orig_wav = sine_wav(440.0);
+    let req = Request::post("/api/songs/twinkle/audio/backing")
+        .header(header::CONTENT_TYPE, "audio/wav")
+        .body(Body::from(orig_wav.clone()))
+        .unwrap();
+    let (st, body) = send(&app, req).await;
+    assert_eq!(st, StatusCode::OK);
+    let mut song: Song = serde_json::from_slice(&body).unwrap();
+
+    song.audio[0].semitones = 12;
+    let (st, body) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/twinkle",
+            &serde_json::to_value(&song).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let saved: Song = serde_json::from_slice(&body).unwrap();
+    assert_eq!(saved.audio[0].semitones, 12);
+
+    let cache_plus12 = root.join("twinkle/backing.shift+12.wav");
+    assert!(cache_plus12.is_file());
+
+    let (st, shifted_bytes) = send(&app, get("/api/songs/twinkle/audio/backing")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_ne!(shifted_bytes, orig_wav);
+
+    // Range request tetap berfungsi untuk file cache bergeser.
+    let range_req = Request::get("/api/songs/twinkle/audio/backing")
+        .header(header::RANGE, "bytes=0-15")
+        .body(Body::empty())
+        .unwrap();
+    let (st, part) = send(&app, range_req).await;
+    assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(part.len(), 16);
+
+    // Ubah ke -2: cache +12 dihapus, cache -2 dibuat.
+    let mut song2 = saved;
+    song2.audio[0].semitones = -2;
+    let (st, body) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/twinkle",
+            &serde_json::to_value(&song2).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let saved2: Song = serde_json::from_slice(&body).unwrap();
+    assert!(!cache_plus12.exists());
+    let cache_minus2 = root.join("twinkle/backing.shift-2.wav");
+    assert!(cache_minus2.is_file());
+
+    // Ubah ke 0: cache -2 dihapus, GET kembali menyajikan file asli.
+    let mut song3 = saved2;
+    song3.audio[0].semitones = 0;
+    let (st, body) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/twinkle",
+            &serde_json::to_value(&song3).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let saved3: Song = serde_json::from_slice(&body).unwrap();
+    assert!(!cache_minus2.exists());
+    let (st, back_bytes) = send(&app, get("/api/songs/twinkle/audio/backing")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(back_bytes, orig_wav);
+
+    // Geser lagi ke +1 lalu ganti file asli lewat upload -> cache lama ikut dihapus, semitones kembali 0.
+    let mut song4 = saved3;
+    song4.audio[0].semitones = 1;
+    let (st, body) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/twinkle",
+            &serde_json::to_value(&song4).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let saved4: Song = serde_json::from_slice(&body).unwrap();
+    let cache_plus1 = root.join("twinkle/backing.shift+1.wav");
+    assert!(cache_plus1.is_file());
+
+    let req = Request::post("/api/songs/twinkle/audio/backing")
+        .header(header::CONTENT_TYPE, "audio/wav")
+        .body(Body::from(orig_wav.clone()))
+        .unwrap();
+    let (st, body) = send(&app, req).await;
+    assert_eq!(st, StatusCode::OK);
+    let replaced: Song = serde_json::from_slice(&body).unwrap();
+    assert_eq!(replaced.audio[0].semitones, 0);
+    assert!(replaced.rev > saved4.rev);
+    assert!(!cache_plus1.exists());
+
+    let (st, back_bytes) = send(&app, get("/api/songs/twinkle/audio/backing")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(back_bytes, orig_wav);
+}
+
+#[tokio::test]
+async fn oversize_upload_is_json_413() {
+    let (_d, app) = setup();
+    let (st, body) = send(
+        &app,
+        upload(
+            "/api/songs/twinkle/audio/backing",
+            "audio/mpeg",
+            50 * 1024 * 1024 + 1,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+    let v: Value = serde_json::from_slice(&body).expect("413 body must be JSON");
+    assert_eq!(v["error"], "File terlalu besar (maks 50 MB)");
+}
+
+#[tokio::test]
+async fn missing_asset_with_extension_is_404() {
+    let (_d, app) = setup();
+    let (st, _) = send(&app, get("/pkg/nope.wasm")).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn post_to_spa_route_is_405() {
+    let (_d, app) = setup();
+    let req = Request::post("/latihan/twinkle")
+        .body(Body::empty())
+        .unwrap();
+    let (st, _) = send(&app, req).await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+
+    let head = Request::head("/latihan/twinkle")
+        .body(Body::empty())
+        .unwrap();
+    let (st, body) = send(&app, head).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.is_empty());
+}

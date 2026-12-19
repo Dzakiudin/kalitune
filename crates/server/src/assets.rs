@@ -1,6 +1,9 @@
 //! Aset web yang di-embed (hasil build `crates/web/dist`) dengan fallback SPA.
 
-use axum::http::{StatusCode, Uri, header};
+use std::path::Path;
+
+use axum::body::Body;
+use axum::http::{Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use rust_embed::RustEmbed;
 
@@ -22,13 +25,21 @@ fn file_response(path: &str) -> Option<Response> {
     )
 }
 
-/// File embed untuk `path`; path tak dikenal jatuh ke `index.html`, atau halaman pengganti.
+fn has_extension(path: &str) -> bool {
+    let last = path.rsplit('/').next().unwrap_or("");
+    Path::new(last).extension().is_some()
+}
+
+/// File embed untuk `path`; path berekstensi yang tidak ada -> 404; lainnya jatuh ke `index.html`.
 pub fn serve(path: &str) -> Response {
     let path = path.trim_start_matches('/');
     if !path.is_empty()
         && let Some(r) = file_response(path)
     {
         return r;
+    }
+    if has_extension(path) {
+        return StatusCode::NOT_FOUND.into_response();
     }
     file_response("index.html").unwrap_or_else(|| {
         (
@@ -41,7 +52,7 @@ pub fn serve(path: &str) -> Response {
 }
 
 /// Handler fallback untuk router.
-pub async fn fallback(uri: Uri) -> Response {
+pub async fn fallback(method: Method, uri: Uri) -> Response {
     let path = uri.path();
     if path == "/api" || path.starts_with("/api/") {
         return (
@@ -50,5 +61,16 @@ pub async fn fallback(uri: Uri) -> Response {
         )
             .into_response();
     }
-    serve(path)
+    if method != Method::GET && method != Method::HEAD {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET, HEAD")],
+        )
+            .into_response();
+    }
+    let mut res = serve(path);
+    if method == Method::HEAD {
+        *res.body_mut() = Body::empty();
+    }
+    res
 }
