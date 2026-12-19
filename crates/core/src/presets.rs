@@ -57,13 +57,23 @@ mod tests {
         let ids: Vec<String> = presets().into_iter().map(|s| s.id).collect();
         assert_eq!(
             ids,
-            ["twinkle", "ode-to-joy", "happy-birthday", "jingle-bells", "latihan-akor"]
+            [
+                "twinkle",
+                "ode-to-joy",
+                "happy-birthday",
+                "jingle-bells",
+                "latihan-akor"
+            ]
         );
         for &(id, _, _, tab) in &PRESETS {
             let p = parse_tab(tab, 17);
             assert_eq!(p.missing, 0, "{id} punya not yang hilang");
             assert!(!p.notes.is_empty(), "{id} kosong");
         }
-        assert!(presets().iter().all(|s| s.keys == 17 && !s.notes.is_empty()));
+        assert!(
+            presets()
+                .iter()
+                .all(|s| s.keys == 17 && !s.notes.is_empty())
+        );
     }
 }

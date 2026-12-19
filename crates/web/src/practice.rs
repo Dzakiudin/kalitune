@@ -180,7 +180,9 @@ impl Rt {
     /// Atur audio untuk frame ini dan putuskan siapa yang menjadi jam. Posisi ketukan tidak
     /// dimajukan di sini. `dt` dipakai untuk batas waktu penyanggaan.
     fn audio_pre(&mut self, playing: bool, dt: f64) -> ClockSrc {
-        let Some(b) = &self.backing else { return ClockSrc::Own };
+        let Some(b) = &self.backing else {
+            return ClockSrc::Own;
+        };
         if !self.backing_on || b.failed() {
             b.pause();
             self.slow = false;
@@ -197,7 +199,13 @@ impl Rt {
             }
             return ClockSrc::Own;
         }
-        let plan = avsync::plan_audio(self.player.beat, self.song.offset_sec, 0.0, self.song.bpm, b.duration());
+        let plan = avsync::plan_audio(
+            self.player.beat,
+            self.song.offset_sec,
+            0.0,
+            self.song.bpm,
+            b.duration(),
+        );
         let AudioPlan::Play(t) = plan else {
             b.pause();
             self.backing_pending = true;
@@ -251,7 +259,13 @@ impl Rt {
     fn debug_report(&mut self, clocked: bool) {
         let Some(b) = &self.backing else { return };
         let t = b.time_sec();
-        let drift = avsync::drift_ms(self.player.beat, t, self.song.offset_sec, 0.0, self.song.bpm);
+        let drift = avsync::drift_ms(
+            self.player.beat,
+            t,
+            self.song.offset_sec,
+            0.0,
+            self.song.bpm,
+        );
         // Lewati transien awal setelah audio mulai/seek.
         if clocked && self.clocked_frames >= 15 {
             self.drift.add(drift);
@@ -275,7 +289,13 @@ impl Rt {
 
     fn debug_drift_now(&self) -> f64 {
         self.backing.as_ref().map_or(0.0, |b| {
-            avsync::drift_ms(self.player.beat, b.time_sec(), self.song.offset_sec, 0.0, self.song.bpm)
+            avsync::drift_ms(
+                self.player.beat,
+                b.time_sec(),
+                self.song.offset_sec,
+                0.0,
+                self.song.bpm,
+            )
         })
     }
 
@@ -391,7 +411,12 @@ impl Rt {
             return None;
         }
         let grab = calib_ops::grab_at(&self.cal, x, y, self.w, self.h);
-        self.drag = Some(Drag { grab, x, y, start: self.cal.clone() });
+        self.drag = Some(Drag {
+            grab,
+            x,
+            y,
+            start: self.cal.clone(),
+        });
         None
     }
 
@@ -425,7 +450,11 @@ impl Rt {
         let mut ended = false;
         if playing {
             let prev = self.player.beat;
-            let audio_t = self.backing.as_ref().filter(|_| clocked).map(Backing::time_sec);
+            let audio_t = self
+                .backing
+                .as_ref()
+                .filter(|_| clocked)
+                .map(Backing::time_sec);
             let fired = match audio_t {
                 Some(t) => {
                     let target = audio_beat(t, self.song.offset_sec, 0.0, self.song.bpm);
@@ -742,9 +771,8 @@ fn PracticeView(song: Song) -> impl IntoView {
     let debug = web_sys::window()
         .and_then(|w| w.location().search().ok())
         .is_some_and(|q| avsync::has_debug_flag(&q));
-    let backing = avsync::pick_track(&song.audio).and_then(|kind| {
-        Backing::load(&format!("/api/songs/{}/audio/{kind}", song.id))
-    });
+    let backing = avsync::pick_track(&song.audio)
+        .and_then(|kind| Backing::load(&format!("/api/songs/{}/audio/{kind}", song.id)));
     let has_audio = backing.is_some();
 
     {
@@ -828,11 +856,20 @@ fn PracticeView(song: Song) -> impl IntoView {
     }
     if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
         // Tab disembunyikan (layar HP mati, ganti aplikasi): jeda; pengguna menekan Main untuk lanjut.
+        let shared = shared.clone();
         let vis = Listener::add(doc.clone().into(), "visibilitychange", move |_| {
             if web_sys::window()
                 .and_then(|w| w.document())
                 .is_some_and(|d| d.hidden())
             {
+                // Jeda audio iringan langsung di sini: rAF berhenti di tab tersembunyi,
+                // sedangkan elemen audio tetap berbunyi di latar belakang.
+                with_rt(&shared, |rt| {
+                    if let Some(b) = &rt.backing {
+                        b.pause();
+                    }
+                    rt.backing_pending = true;
+                });
                 playing.set(false);
             }
         });
@@ -968,7 +1005,10 @@ fn PracticeView(song: Song) -> impl IntoView {
     let on_volume = {
         let shared = shared.clone();
         move |ev| {
-            let v = event_target_value(&ev).parse::<u32>().unwrap_or(80).min(100);
+            let v = event_target_value(&ev)
+                .parse::<u32>()
+                .unwrap_or(80)
+                .min(100);
             volume.set(v);
             with_rt(&shared, |rt| {
                 if let Some(b) = &rt.backing {

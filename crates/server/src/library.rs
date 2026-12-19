@@ -73,7 +73,22 @@ fn slug_max(title: &str, max: usize) -> String {
     }
     out.truncate(max);
     let out = out.trim_end_matches('-');
-    if out.is_empty() { "lagu".into() } else { out.into() }
+    if out.is_empty() {
+        "lagu".into()
+    } else if is_reserved_name(out) {
+        format!("{out}-lagu")
+    } else {
+        out.into()
+    }
+}
+
+/// Nama perangkat yang dicadangkan Windows (tidak boleh jadi nama folder).
+fn is_reserved_name(s: &str) -> bool {
+    matches!(s, "con" | "prn" | "aux" | "nul")
+        || ["com", "lpt"].iter().any(|p| {
+            s.strip_prefix(p)
+                .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+        })
 }
 
 fn kind_name(kind: AudioKind) -> &'static str {
@@ -192,7 +207,9 @@ impl Library {
         let text = fs::read_to_string(self.dir(id)?.join(SONG_FILE))?;
         let song = Song::from_json(&text).map_err(|e| LibError::Invalid(e.to_string()))?;
         if song.id != id {
-            return Err(LibError::Invalid("id di song.json tidak cocok dengan folder".into()));
+            return Err(LibError::Invalid(
+                "id di song.json tidak cocok dengan folder".into(),
+            ));
         }
         Ok(song)
     }
@@ -212,14 +229,22 @@ impl Library {
         Ok(())
     }
 
-    pub fn create_from_tab(&self, title: &str, tab: &str, bpm: f64, keys: u8) -> Result<Song, LibError> {
+    pub fn create_from_tab(
+        &self,
+        title: &str,
+        tab: &str,
+        bpm: f64,
+        keys: u8,
+    ) -> Result<Song, LibError> {
         let title = title.trim();
         if title.is_empty() {
             return Err(LibError::Invalid("judul tidak boleh kosong".into()));
         }
         let parsed = parse_tab(tab, keys);
         if parsed.notes.is_empty() {
-            return Err(LibError::Invalid("tab tidak berisi not yang bisa dimainkan".into()));
+            return Err(LibError::Invalid(
+                "tab tidak berisi not yang bisa dimainkan".into(),
+            ));
         }
         let mut song = Song::new("lagu", title, bpm, keys);
         song.notes = parsed.notes;
@@ -260,7 +285,13 @@ impl Library {
         Ok(())
     }
 
-    pub fn save_audio(&self, id: &str, kind: AudioKind, ext: &str, bytes: &[u8]) -> Result<Song, LibError> {
+    pub fn save_audio(
+        &self,
+        id: &str,
+        kind: AudioKind,
+        ext: &str,
+        bytes: &[u8],
+    ) -> Result<Song, LibError> {
         if !AUDIO_EXTS.contains(&ext) {
             return Err(LibError::Invalid("ekstensi audio tidak didukung".into()));
         }
@@ -271,7 +302,11 @@ impl Library {
         let tmp = dir.join(format!("{file}.tmp"));
         fs::write(&tmp, bytes)?;
         fs::rename(&tmp, dir.join(&file))?;
-        for old in song.audio.iter().filter(|t| t.kind == kind && t.file != file) {
+        for old in song
+            .audio
+            .iter()
+            .filter(|t| t.kind == kind && t.file != file)
+        {
             let _ = fs::remove_file(dir.join(&old.file));
         }
         song.audio.retain(|t| t.kind != kind);
@@ -282,12 +317,20 @@ impl Library {
 
     pub fn audio_path(&self, id: &str, kind: AudioKind) -> Result<PathBuf, LibError> {
         let song = self.get(id)?;
-        let track = song.audio.iter().find(|t| t.kind == kind).ok_or(LibError::NotFound)?;
+        let track = song
+            .audio
+            .iter()
+            .find(|t| t.kind == kind)
+            .ok_or(LibError::NotFound)?;
         if !valid_audio_file(kind, &track.file) {
             return Err(LibError::Invalid("nama file audio tidak valid".into()));
         }
         let path = self.dir(id)?.join(&track.file);
-        if path.is_file() { Ok(path) } else { Err(LibError::NotFound) }
+        if path.is_file() {
+            Ok(path)
+        } else {
+            Err(LibError::NotFound)
+        }
     }
 }
 
@@ -298,8 +341,18 @@ mod tests {
     #[test]
     fn slugs() {
         assert_eq!(slug("Lagu Saya"), "lagu-saya");
-        assert_eq!(slug("  --Ode!! to   Joy (Beethoven) "), "ode-to-joy-beethoven");
+        assert_eq!(
+            slug("  --Ode!! to   Joy (Beethoven) "),
+            "ode-to-joy-beethoven"
+        );
         assert_eq!(slug("日本語"), "lagu");
+        assert_eq!(slug("Con"), "con-lagu");
+        assert_eq!(slug("AUX"), "aux-lagu");
+        assert_eq!(slug("Com1"), "com1-lagu");
+        assert_eq!(slug("lpt9"), "lpt9-lagu");
+        assert_eq!(slug("com10"), "com10");
+        assert_eq!(slug("com0"), "com0");
+        assert_eq!(slug("console"), "console");
         assert_eq!(slug(&"a".repeat(100)).len(), 64);
         assert!(!slug(&format!("{} b", "a".repeat(63))).ends_with('-'));
     }

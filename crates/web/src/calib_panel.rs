@@ -29,7 +29,11 @@ impl Repeater {
 }
 
 /// Tombol nudge: sekali saat ditekan, berulang setelah 350 ms ditahan; Enter/Spasi sekali.
-fn nudge_btn(label: &'static str, aria: &'static str, act: impl Fn() + Clone + 'static) -> impl IntoView {
+fn nudge_btn(
+    label: &'static str,
+    aria: &'static str,
+    act: impl Fn() + Clone + 'static,
+) -> impl IntoView {
     let rep = StoredValue::new_local(Repeater::default());
     let stop = move || rep.update_value(Repeater::stop);
     let down = {
@@ -111,7 +115,10 @@ impl Editor {
 }
 
 fn parse(ev: &web_sys::Event) -> Option<f64> {
-    event_target_value(ev).parse::<f64>().ok().filter(|v| v.is_finite())
+    event_target_value(ev)
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
 }
 
 #[component]
@@ -155,7 +162,9 @@ pub fn CalibPanel(
     };
 
     let on_keys = move |ev| {
-        let Ok(k) = event_target_value(&ev).parse::<u8>() else { return };
+        let Ok(k) = event_target_value(&ev).parse::<u8>() else {
+            return;
+        };
         if let Some(c) = ed.with(|rt| rt.switch_keys(k)) {
             selected.set(None);
             snap.set(c);

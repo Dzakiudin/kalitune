@@ -240,8 +240,12 @@ mod tests {
         assert_eq!(Prefs { volume: 400, ..d }.sanitized().volume, 100);
         assert_eq!(Prefs { speed_pct: 3, ..d }.sanitized().speed_pct, 25);
         // setelan lama (tanpa iringan/volume) tetap terbaca
-        let old: Prefs = serde_json::from_str(r#"{"mode":"wait","speed_pct":60,"sound":false}"#).unwrap();
-        assert_eq!((old.mode, old.speed_pct, old.sound), (ModePref::Wait, 60, false));
+        let old: Prefs =
+            serde_json::from_str(r#"{"mode":"wait","speed_pct":60,"sound":false}"#).unwrap();
+        assert_eq!(
+            (old.mode, old.speed_pct, old.sound),
+            (ModePref::Wait, 60, false)
+        );
         assert_eq!((old.iringan, old.volume), (true, 80));
         assert_eq!(Prefs { speed_pct: 62, ..d }.sanitized().speed_pct, 60);
     }

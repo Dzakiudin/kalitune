@@ -20,7 +20,13 @@ pub enum AudioPlan {
 }
 
 /// Rencana audio untuk `beat`. `duration` (detik) dari elemen audio bila sudah diketahui.
-pub fn plan_audio(beat: f64, offset_sec: f64, latency_sec: f64, bpm: f64, duration: Option<f64>) -> AudioPlan {
+pub fn plan_audio(
+    beat: f64,
+    offset_sec: f64,
+    latency_sec: f64,
+    bpm: f64,
+    duration: Option<f64>,
+) -> AudioPlan {
     let t = time_for_beat(beat, offset_sec, latency_sec, bpm);
     if !t.is_finite() || t < 0.0 {
         return AudioPlan::Hold;
@@ -78,7 +84,11 @@ mod tests {
 
     #[test]
     fn inverse_of_audio_beat() {
-        for (beat, off, lat, bpm) in [(0.0, 0.0, 0.0, 120.0), (7.5, 1.25, 0.1, 90.0), (-2.0, 0.5, -0.05, 60.0)] {
+        for (beat, off, lat, bpm) in [
+            (0.0, 0.0, 0.0, 120.0),
+            (7.5, 1.25, 0.1, 90.0),
+            (-2.0, 0.5, -0.05, 60.0),
+        ] {
             let t = time_for_beat(beat, off, lat, bpm);
             assert!((audio_beat(t, off, lat, bpm) - beat).abs() < 1e-9);
         }
@@ -90,15 +100,27 @@ mod tests {
         assert_eq!(plan_audio(-1.0, 0.0, 0.0, 120.0, None), AudioPlan::Hold);
         assert_eq!(plan_audio(1.0, 1.0, 0.0, 120.0, None), AudioPlan::Play(1.5));
         // beat 1 dengan offset 1 s: waktu audio 1.5; lead-in sebelum offset tetap Play bila t >= 0
-        assert_eq!(plan_audio(-2.0, 1.0, 0.0, 120.0, None), AudioPlan::Play(0.0));
+        assert_eq!(
+            plan_audio(-2.0, 1.0, 0.0, 120.0, None),
+            AudioPlan::Play(0.0)
+        );
         assert_eq!(plan_audio(-3.0, 1.0, 0.0, 120.0, None), AudioPlan::Hold);
-        assert_eq!(plan_audio(10.0, 0.0, 0.0, 120.0, Some(5.0)), AudioPlan::Hold);
-        assert_eq!(plan_audio(2.0, 0.0, 0.0, 120.0, Some(5.0)), AudioPlan::Play(1.0));
+        assert_eq!(
+            plan_audio(10.0, 0.0, 0.0, 120.0, Some(5.0)),
+            AudioPlan::Hold
+        );
+        assert_eq!(
+            plan_audio(2.0, 0.0, 0.0, 120.0, Some(5.0)),
+            AudioPlan::Play(1.0)
+        );
         assert_eq!(plan_audio(f64::NAN, 0.0, 0.0, 120.0, None), AudioPlan::Hold);
     }
 
     fn track(kind: AudioKind) -> AudioTrack {
-        AudioTrack { kind, file: "x.mp3".into() }
+        AudioTrack {
+            kind,
+            file: "x.mp3".into(),
+        }
     }
 
     #[test]

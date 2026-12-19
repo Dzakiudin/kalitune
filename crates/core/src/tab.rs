@@ -17,9 +17,10 @@ fn is_dot(c: char) -> bool {
 }
 
 /// Ambil satu token dari `chars[i..]`: `(...)` (opsional diikuti `:dur`) atau deretan non-spasi tanpa `|`.
-fn next_token(chars: &[char], mut i: usize) -> (String, usize) {
+/// `last_close` = indeks `)` terakhir di `chars` (dihitung sekali, supaya pemindaian tetap linear).
+fn next_token(chars: &[char], mut i: usize, last_close: Option<usize>) -> (String, usize) {
     let start = i;
-    if chars[i] == '(' && chars[i..].contains(&')') {
+    if chars[i] == '(' && last_close.is_some_and(|c| c >= i) {
         while i < chars.len() && chars[i] != ')' {
             i += 1;
         }
@@ -78,6 +79,7 @@ fn scan_notes(body: &str) -> Vec<(u8, u8)> {
 pub fn parse_tab(src: &str, keys: u8) -> TabParse {
     let tines = layout(keys);
     let chars: Vec<char> = src.chars().collect();
+    let last_close = chars.iter().rposition(|&c| c == ')');
     let mut notes = Vec::new();
     let mut missing = 0usize;
     let mut t = 0.0f64;
@@ -87,7 +89,7 @@ pub fn parse_tab(src: &str, keys: u8) -> TabParse {
             i += 1;
             continue;
         }
-        let (token, next) = next_token(&chars, i);
+        let (token, next) = next_token(&chars, i, last_close);
         i = next;
         let (body, dur) = split_body_dur(&token);
         if !body.is_empty() && body.chars().all(|c| c == '-') {
@@ -148,7 +150,11 @@ pub fn to_tab(notes: &[Note]) -> (String, usize) {
             None => skipped += 1,
         }
     }
-    writable.sort_by(|a, b| a.0.beat.total_cmp(&b.0.beat).then(a.0.pitch.cmp(&b.0.pitch)));
+    writable.sort_by(|a, b| {
+        a.0.beat
+            .total_cmp(&b.0.beat)
+            .then(a.0.pitch.cmp(&b.0.pitch))
+    });
 
     // Kelompokkan not dengan beat yang sama.
     let mut groups: Vec<(f64, f64, Vec<String>)> = Vec::new(); // (beat, dur, teks)
@@ -191,6 +197,18 @@ pub fn to_tab(notes: &[Note]) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_unclosed_parens_is_fast() {
+        let src = "( ".repeat(1_000_000);
+        let start = std::time::Instant::now();
+        let _ = parse_tab(&src, 17);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 
     fn pitches(p: &TabParse) -> Vec<u8> {
         p.notes.iter().map(|n| n.pitch).collect()

@@ -82,7 +82,11 @@ pub fn draw(
         if f > 0.0 {
             ctx.set_fill_style_str(&format!("rgba(255,255,255,{})", 0.06 + f * 0.35));
         } else {
-            ctx.set_fill_style_str(if i % 2 == 1 { "rgba(255,255,255,.05)" } else { "rgba(255,255,255,.09)" });
+            ctx.set_fill_style_str(if i % 2 == 1 {
+                "rgba(255,255,255,.05)"
+            } else {
+                "rgba(255,255,255,.09)"
+            });
         }
         ctx.fill_rect(x - tw / 2.0, 0.0, tw, hy);
         ctx.set_fill_style_str("rgba(255,255,255,.14)");
@@ -91,10 +95,16 @@ pub fn draw(
 
     // not jatuh
     let nh = pill_height(ppb);
-    let next_beat = if player.waiting { player.next_beat(song) } else { None };
+    let next_beat = if player.waiting {
+        player.next_beat(song)
+    } else {
+        None
+    };
     for k in visible_range(&song.notes, player.beat, ppb, hy, nh) {
         let note = &song.notes[k];
-        let Some(i) = tine_index(cal.keys, note.pitch) else { continue };
+        let Some(i) = tine_index(cal.keys, note.pitch) else {
+            continue;
+        };
         let y = hy - (note.beat - player.beat) * ppb;
         let awaited = next_beat.is_some_and(|b| (b - note.beat).abs() < 1e-9);
         let tail = tail_px(note.dur, ppb);
@@ -118,7 +128,14 @@ pub fn draw(
         ctx.fill();
         ctx.set_shadow_blur(0.0);
         if pw >= 18.0 {
-            label(ctx, &lay[i], x, y - nh / 2.0 + 1.0, (nh * 0.72).min(pw * 0.6), "#1a2a9a");
+            label(
+                ctx,
+                &lay[i],
+                x,
+                y - nh / 2.0 + 1.0,
+                (nh * 0.72).min(pw * 0.6),
+                "#1a2a9a",
+            );
         }
     }
 
@@ -134,7 +151,11 @@ pub fn draw(
         let len = key_len(base, f64::from(t.pitch) - 60.0);
         let f = fl(i);
         if f > 0.0 {
-            ctx.set_fill_style_str(&format!("rgb(255,{},{})", (255.0 - f * 45.0).round(), (255.0 - f * 190.0).round()));
+            ctx.set_fill_style_str(&format!(
+                "rgb(255,{},{})",
+                (255.0 - f * 45.0).round(),
+                (255.0 - f * 190.0).round()
+            ));
         } else {
             ctx.set_fill_style_str("#f3f5fb");
         }
@@ -207,5 +228,9 @@ pub fn draw_missing(ctx: &Ctx, missing: usize, keys: u8) {
     ctx.set_font(&format!("700 13px {FONT}"));
     ctx.set_text_align("left");
     ctx.set_text_baseline("top");
-    let _ = ctx.fill_text(&format!("{missing} not tidak ada di kalimba {keys} bilah (dilewati)"), 10.0, 10.0);
+    let _ = ctx.fill_text(
+        &format!("{missing} not tidak ada di kalimba {keys} bilah (dilewati)"),
+        10.0,
+        10.0,
+    );
 }

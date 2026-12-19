@@ -13,7 +13,13 @@ const PLACEHOLDER: &str = "<!doctype html><html lang=\"id\"><meta charset=\"utf-
 fn file_response(path: &str) -> Option<Response> {
     let file = Dist::get(path)?;
     let mime = mime_guess::from_path(path).first_or_octet_stream();
-    Some(([(header::CONTENT_TYPE, mime.to_string())], file.data.into_owned()).into_response())
+    Some(
+        (
+            [(header::CONTENT_TYPE, mime.to_string())],
+            file.data.into_owned(),
+        )
+            .into_response(),
+    )
 }
 
 /// File embed untuk `path`; path tak dikenal jatuh ke `index.html`, atau halaman pengganti.

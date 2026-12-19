@@ -8,7 +8,10 @@ use kalitune_server::library::Library;
 use kalitune_server::{app_with_port, net};
 
 #[derive(Parser)]
-#[command(name = "kalitune", about = "KaliTune: latihan kalimba di HP lewat Wi-Fi lokal")]
+#[command(
+    name = "kalitune",
+    about = "KaliTune: latihan kalimba di HP lewat Wi-Fi lokal"
+)]
 struct Cli {
     /// Port server
     #[arg(long, default_value_t = 8080)]
@@ -41,7 +44,11 @@ async fn main() -> ExitCode {
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", cli.port)).await {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
-            eprintln!("Port {} sudah dipakai, coba --port {}", cli.port, cli.port.saturating_add(1));
+            eprintln!(
+                "Port {} sudah dipakai, coba --port {}",
+                cli.port,
+                cli.port.saturating_add(1)
+            );
             return ExitCode::FAILURE;
         }
         Err(e) => {

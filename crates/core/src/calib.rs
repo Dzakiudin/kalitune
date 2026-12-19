@@ -95,7 +95,26 @@ impl Calibration {
         let hy_max = (stage_h - 40.0).max(20.0);
         self.hy = self.hy.clamp(20.0, hy_max);
         let w_max = (stage_w * 3.0).max(60.0);
-        self.w = self.w.clamp(60.0, w_max);
+        self.w = if self.w.is_finite() {
+            self.w.clamp(60.0, w_max)
+        } else {
+            60.0_f64.max(stage_w * 0.94)
+        };
+        self.ppb = if self.ppb.is_finite() {
+            self.ppb.clamp(40.0, 240.0)
+        } else {
+            110.0
+        };
+        self.tw = if self.tw.is_finite() {
+            self.tw.clamp(30.0, 100.0)
+        } else {
+            70.0
+        };
+        self.ppm = if self.ppm.is_finite() {
+            self.ppm.clamp(2.0, 14.0)
+        } else {
+            3.78
+        };
         self.tine_dx.resize(self.keys as usize, 0.0);
     }
 }
@@ -111,6 +130,28 @@ mod tests {
         c.w = 170.0;
         c.cx = 0.0;
         c
+    }
+
+    #[test]
+    fn clamp_bounds_ppb_tw_ppm() {
+        let mut c = base();
+        c.ppb = 0.0;
+        c.tw = 500.0;
+        c.ppm = -1.0;
+        c.clamp(400.0, 800.0);
+        assert_eq!((c.ppb, c.tw, c.ppm), (40.0, 100.0, 2.0));
+        c.ppb = 1e9;
+        c.tw = 1.0;
+        c.ppm = 99.0;
+        c.clamp(400.0, 800.0);
+        assert_eq!((c.ppb, c.tw, c.ppm), (240.0, 30.0, 14.0));
+        c.ppb = f64::NAN;
+        c.tw = f64::INFINITY;
+        c.ppm = f64::NAN;
+        c.w = f64::NAN;
+        c.clamp(400.0, 800.0);
+        assert_eq!((c.ppb, c.tw, c.ppm), (110.0, 70.0, 3.78));
+        assert!(c.w.is_finite());
     }
 
     #[test]

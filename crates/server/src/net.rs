@@ -30,7 +30,9 @@ pub fn lan_urls(port: u16) -> Vec<String> {
         .collect();
     ips.sort_by_key(|ip| (rank(*ip), *ip));
     ips.dedup();
-    ips.into_iter().map(|ip| format!("http://{ip}:{port}")).collect()
+    ips.into_iter()
+        .map(|ip| format!("http://{ip}:{port}"))
+        .collect()
 }
 
 pub fn qr_svg(text: &str) -> String {
@@ -53,10 +55,7 @@ pub fn qr_svg(text: &str) -> String {
 
 pub fn qr_terminal(text: &str) -> String {
     match QrCode::new(text.as_bytes()) {
-        Ok(code) => code
-            .render::<unicode::Dense1x2>()
-            .quiet_zone(true)
-            .build(),
+        Ok(code) => code.render::<unicode::Dense1x2>().quiet_zone(true).build(),
         Err(_) => String::new(),
     }
 }

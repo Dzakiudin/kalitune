@@ -27,7 +27,10 @@ pub fn app_with_port(lib: Arc<Library>, port: u16) -> Router {
     Router::new()
         .route("/api/info", get(move || info(port)))
         .route("/api/songs", get(list_songs).post(create_song))
-        .route("/api/songs/{id}", get(get_song).put(put_song).delete(delete_song))
+        .route(
+            "/api/songs/{id}",
+            get(get_song).put(put_song).delete(delete_song),
+        )
         .route(
             "/api/songs/{id}/audio/{kind}",
             get(get_audio)
@@ -35,12 +38,77 @@ pub fn app_with_port(lib: Arc<Library>, port: u16) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_AUDIO_BYTES)),
         )
         .fallback(crate::assets::fallback)
+        .layer(axum::middleware::from_fn(host_guard))
         .with_state(lib)
+}
+
+/// Tolak `Host` yang bukan IP literal, `localhost`, atau nama komputer ini
+/// (perlindungan DNS-rebinding). Tanpa header Host (HTTP/1.0) dibiarkan lewat.
+async fn host_guard(req: Request, next: axum::middleware::Next) -> Response {
+    let ok = match req.headers().get(header::HOST) {
+        None => true,
+        Some(v) => v
+            .to_str()
+            .is_ok_and(|h| host_allowed(h, machine_hostname().as_deref())),
+    };
+    if ok {
+        next.run(req).await
+    } else {
+        ApiError(
+            StatusCode::MISDIRECTED_REQUEST,
+            "Host tidak diizinkan".into(),
+        )
+        .into_response()
+    }
+}
+
+fn machine_hostname() -> Option<String> {
+    ["COMPUTERNAME", "HOSTNAME"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok())
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+}
+
+fn host_allowed(host: &str, machine: Option<&str>) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ip, _)) => ip,
+            None => return false,
+        }
+    } else {
+        host.rsplit_once(':').map_or(host.as_str(), |(n, _)| n)
+    };
+    if name.parse::<std::net::IpAddr>().is_ok() || name == "localhost" {
+        return true;
+    }
+    machine.is_some_and(|m| name == m || name.strip_suffix(".local") == Some(m))
+}
+
+/// POST/PUT JSON harus ber-`Content-Type: application/json` (memaksa preflight CORS).
+fn require_json(headers: &HeaderMap) -> ApiResult<()> {
+    let ok = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"));
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type harus application/json".into(),
+        ))
+    }
 }
 
 async fn info(port: u16) -> Json<serde_json::Value> {
     let urls = crate::net::lan_urls(port);
-    let main = urls.first().cloned().unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+    let main = urls
+        .first()
+        .cloned()
+        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
     Json(json!({ "urls": urls, "qr_svg": crate::net::qr_svg(&main) }))
 }
 
@@ -78,20 +146,31 @@ async fn run<T: Send + 'static>(
 }
 
 fn check_id(id: &str) -> ApiResult<()> {
-    if valid_id(id) { Ok(()) } else { Err(LibError::BadId.into()) }
+    if valid_id(id) {
+        Ok(())
+    } else {
+        Err(LibError::BadId.into())
+    }
 }
 
 fn parse_kind(kind: &str) -> ApiResult<AudioKind> {
     match kind {
         "original" => Ok(AudioKind::Original),
         "backing" => Ok(AudioKind::Backing),
-        _ => Err(ApiError(StatusCode::BAD_REQUEST, "jenis audio harus original atau backing".into())),
+        _ => Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "jenis audio harus original atau backing".into(),
+        )),
     }
 }
 
 fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> ApiResult<T> {
-    serde_json::from_slice(bytes)
-        .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, format!("JSON tidak valid: {e}")))
+    serde_json::from_slice(bytes).map_err(|e| {
+        ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("JSON tidak valid: {e}"),
+        )
+    })
 }
 
 async fn list_songs(State(lib): State<Arc<Library>>) -> ApiResult<Response> {
@@ -107,9 +186,17 @@ struct NewSong {
     keys: u8,
 }
 
-async fn create_song(State(lib): State<Arc<Library>>, body: Bytes) -> ApiResult<Response> {
+async fn create_song(
+    State(lib): State<Arc<Library>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    require_json(&headers)?;
     let new: NewSong = parse_json(&body)?;
-    let song = run(lib, move |l| l.create_from_tab(&new.title, &new.tab, new.bpm, new.keys)).await?;
+    let song = run(lib, move |l| {
+        l.create_from_tab(&new.title, &new.tab, new.bpm, new.keys)
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(song)).into_response())
 }
 
@@ -119,11 +206,20 @@ async fn get_song(State(lib): State<Arc<Library>>, Path(id): Path<String>) -> Ap
     Ok(Json(song).into_response())
 }
 
-async fn put_song(State(lib): State<Arc<Library>>, Path(id): Path<String>, body: Bytes) -> ApiResult<Response> {
+async fn put_song(
+    State(lib): State<Arc<Library>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    require_json(&headers)?;
     check_id(&id)?;
     let song: Song = parse_json(&body)?;
     if song.id != id {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "id di body harus sama dengan id di URL".into()));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "id di body harus sama dengan id di URL".into(),
+        ));
     }
     let saved = run(lib, move |l| {
         l.get(&song.id)?;
@@ -134,7 +230,10 @@ async fn put_song(State(lib): State<Arc<Library>>, Path(id): Path<String>, body:
     Ok(Json(saved).into_response())
 }
 
-async fn delete_song(State(lib): State<Arc<Library>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+async fn delete_song(
+    State(lib): State<Arc<Library>>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
     check_id(&id)?;
     run(lib, move |l| l.delete(&id)).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -184,5 +283,23 @@ async fn get_audio(
     match ServeFile::new(path).oneshot(req).await {
         Ok(res) => Ok(res.into_response()),
         Err(e) => match e {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_allowed;
+
+    #[test]
+    fn hosts() {
+        assert!(host_allowed("127.0.0.1:8080", None));
+        assert!(host_allowed("192.168.1.5", None));
+        assert!(host_allowed("[::1]:8080", None));
+        assert!(host_allowed("LocalHost:8080", None));
+        assert!(host_allowed("my-pc:8080", Some("my-pc")));
+        assert!(host_allowed("my-pc.local", Some("my-pc")));
+        assert!(!host_allowed("evil.example", Some("my-pc")));
+        assert!(!host_allowed("evil.example:8080", None));
+        assert!(!host_allowed("127.0.0.1.evil.example", None));
     }
 }

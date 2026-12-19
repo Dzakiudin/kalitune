@@ -48,14 +48,26 @@ mod tests {
     #[test]
     fn pesan() {
         assert_eq!(user_message(&ApiError::Network("x".into())), ERR_CONNECT);
-        assert_eq!(user_message(&ApiError::Status(404, "tidak ada".into())), "Lagu tidak ditemukan.");
-        assert_eq!(user_message(&ApiError::Status(500, "rusak".into())), "Laptop mengirim galat: rusak");
-        assert_eq!(user_message(&ApiError::Status(500, String::new())), "Laptop mengirim galat.");
+        assert_eq!(
+            user_message(&ApiError::Status(404, "tidak ada".into())),
+            "Lagu tidak ditemukan."
+        );
+        assert_eq!(
+            user_message(&ApiError::Status(500, "rusak".into())),
+            "Laptop mengirim galat: rusak"
+        );
+        assert_eq!(
+            user_message(&ApiError::Status(500, String::new())),
+            "Laptop mengirim galat."
+        );
     }
 
     #[test]
     fn badan_galat() {
-        assert_eq!(parse_error_body(r#"{"error":"id tidak valid"}"#), "id tidak valid");
+        assert_eq!(
+            parse_error_body(r#"{"error":"id tidak valid"}"#),
+            "id tidak valid"
+        );
         assert_eq!(parse_error_body("bukan json"), "");
         assert_eq!(parse_error_body(r#"{"x":1}"#), "");
     }

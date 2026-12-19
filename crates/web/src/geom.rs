@@ -52,7 +52,12 @@ mod tests {
     use super::*;
 
     fn note(beat: f64) -> Note {
-        Note { beat, dur: 1.0, pitch: 60, flags: Default::default() }
+        Note {
+            beat,
+            dur: 1.0,
+            pitch: 60,
+            flags: Default::default(),
+        }
     }
 
     #[test]

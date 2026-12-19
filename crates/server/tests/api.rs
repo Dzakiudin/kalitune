@@ -67,7 +67,15 @@ async fn create_get_put_delete() {
     assert_eq!(got.notes.len(), 3);
 
     got.title = "Judul Baru".into();
-    let (st, _) = send(&app, json_req("PUT", "/api/songs/lagu-saya", &serde_json::to_value(&got).unwrap())).await;
+    let (st, _) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/lagu-saya",
+            &serde_json::to_value(&got).unwrap(),
+        ),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let (_, body) = send(&app, get("/api/songs/lagu-saya")).await;
     let got: Song = serde_json::from_slice(&body).unwrap();
@@ -76,10 +84,24 @@ async fn create_get_put_delete() {
     // id di body harus sama dengan id di URL
     let mut other = got.clone();
     other.id = "lain".into();
-    let (st, _) = send(&app, json_req("PUT", "/api/songs/lagu-saya", &serde_json::to_value(&other).unwrap())).await;
+    let (st, _) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/lagu-saya",
+            &serde_json::to_value(&other).unwrap(),
+        ),
+    )
+    .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    let (st, _) = send(&app, Request::delete("/api/songs/lagu-saya").body(Body::empty()).unwrap()).await;
+    let (st, _) = send(
+        &app,
+        Request::delete("/api/songs/lagu-saya")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
     let (st, _) = send(&app, get("/api/songs/lagu-saya")).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
@@ -88,11 +110,21 @@ async fn create_get_put_delete() {
 #[tokio::test]
 async fn bad_id_rejected() {
     let (_d, app) = setup();
-    for uri in ["/api/songs/..%2Fetc", "/api/songs/A_B", "/api/songs/..%5Cetc"] {
+    for uri in [
+        "/api/songs/..%2Fetc",
+        "/api/songs/A_B",
+        "/api/songs/..%5Cetc",
+    ] {
         let (st, _) = send(&app, get(uri)).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{uri}");
     }
-    let (st, _) = send(&app, Request::delete("/api/songs/..%2Fetc").body(Body::empty()).unwrap()).await;
+    let (st, _) = send(
+        &app,
+        Request::delete("/api/songs/..%2Fetc")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
@@ -128,7 +160,11 @@ fn upload(uri: &str, ct: &str, n: usize) -> Request<Body> {
 #[tokio::test]
 async fn audio_upload_and_range() {
     let (_d, app) = setup();
-    let (st, body) = send(&app, upload("/api/songs/twinkle/audio/backing", "audio/mpeg", 1000)).await;
+    let (st, body) = send(
+        &app,
+        upload("/api/songs/twinkle/audio/backing", "audio/mpeg", 1000),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let song: Song = serde_json::from_slice(&body).unwrap();
     assert_eq!(song.audio.len(), 1);
@@ -147,7 +183,11 @@ async fn audio_upload_and_range() {
     assert_eq!(st, StatusCode::NOT_FOUND);
 
     // mengganti trek jenis sama menghapus file lama
-    let (st, body) = send(&app, upload("/api/songs/twinkle/audio/backing", "audio/wav", 50)).await;
+    let (st, body) = send(
+        &app,
+        upload("/api/songs/twinkle/audio/backing", "audio/wav", 50),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let song: Song = serde_json::from_slice(&body).unwrap();
     assert_eq!(song.audio.len(), 1);
@@ -159,8 +199,10 @@ async fn audio_replace_removes_old_file() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("library");
     let lib = Library::open(root.clone()).unwrap();
-    lib.save_audio("twinkle", AudioKind::Backing, "mp3", b"abc").unwrap();
-    lib.save_audio("twinkle", AudioKind::Backing, "wav", b"def").unwrap();
+    lib.save_audio("twinkle", AudioKind::Backing, "mp3", b"abc")
+        .unwrap();
+    lib.save_audio("twinkle", AudioKind::Backing, "wav", b"def")
+        .unwrap();
     assert!(!root.join("twinkle/backing.mp3").exists());
     assert!(root.join("twinkle/backing.wav").exists());
     assert!(lib.get("twinkle").unwrap().audio.len() == 1);
@@ -169,9 +211,17 @@ async fn audio_replace_removes_old_file() {
 #[tokio::test]
 async fn audio_wrong_type() {
     let (_d, app) = setup();
-    let (st, _) = send(&app, upload("/api/songs/twinkle/audio/backing", "text/plain", 10)).await;
+    let (st, _) = send(
+        &app,
+        upload("/api/songs/twinkle/audio/backing", "text/plain", 10),
+    )
+    .await;
     assert_eq!(st, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    let (st, _) = send(&app, upload("/api/songs/twinkle/audio/bogus", "audio/mpeg", 10)).await;
+    let (st, _) = send(
+        &app,
+        upload("/api/songs/twinkle/audio/bogus", "audio/mpeg", 10),
+    )
+    .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
@@ -219,7 +269,10 @@ async fn spa_fallback() {
     let (_d, app) = setup();
     let res = app.clone().oneshot(get("/latihan/twinkle")).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    let ct = res.headers()[header::CONTENT_TYPE].to_str().unwrap().to_string();
+    let ct = res.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .to_string();
     assert!(ct.starts_with("text/html"), "content-type: {ct}");
 }
 
@@ -228,9 +281,72 @@ async fn api_not_swallowed() {
     let (_d, app) = setup();
     let res = app.clone().oneshot(get("/api/tidak-ada")).await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    let ct = res.headers()[header::CONTENT_TYPE].to_str().unwrap().to_string();
+    let ct = res.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .to_string();
     assert!(!ct.starts_with("text/html"));
     let body = res.into_body().collect().await.unwrap().to_bytes();
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["error"], "tidak ditemukan");
+}
+
+#[tokio::test]
+async fn json_routes_require_json_content_type() {
+    let (_d, app) = setup();
+    let body = json!({"title":"X","tab":"1","bpm":90,"keys":17}).to_string();
+    for ct in ["text/plain", "application/x-www-form-urlencoded"] {
+        let req = Request::post("/api/songs")
+            .header(header::CONTENT_TYPE, ct)
+            .body(Body::from(body.clone()))
+            .unwrap();
+        let (st, b) = send(&app, req).await;
+        assert_eq!(st, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(serde_json::from_slice::<Value>(&b).unwrap()["error"].is_string());
+    }
+    let req = Request::post("/api/songs").body(Body::from(body)).unwrap();
+    assert_eq!(send(&app, req).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let req = Request::put("/api/songs/twinkle")
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(send(&app, req).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    // application/json dengan charset tetap diterima.
+    let req = Request::post("/api/songs")
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .body(Body::from(
+            json!({"title":"Z","tab":"1","bpm":90,"keys":17}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(send(&app, req).await.0, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn foreign_host_is_rejected() {
+    let (_d, app) = setup();
+    for host in [
+        "evil.example",
+        "evil.example:8080",
+        "127.0.0.1.evil.example",
+    ] {
+        let req = Request::get("/api/songs")
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .unwrap();
+        let (st, b) = send(&app, req).await;
+        assert_eq!(st, StatusCode::MISDIRECTED_REQUEST);
+        assert!(serde_json::from_slice::<Value>(&b).unwrap()["error"].is_string());
+    }
+    for host in [
+        "127.0.0.1:8080",
+        "192.168.1.20:8080",
+        "localhost:8080",
+        "[::1]:8080",
+    ] {
+        let req = Request::get("/api/songs")
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&app, req).await.0, StatusCode::OK);
+    }
 }

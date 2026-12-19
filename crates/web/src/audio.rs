@@ -84,7 +84,11 @@ impl Backing {
         let el = HtmlAudioElement::new_with_src(url).ok()?;
         el.set_preload("auto");
         // Tempo diubah tanpa mengubah nada.
-        for k in ["preservesPitch", "webkitPreservesPitch", "mozPreservesPitch"] {
+        for k in [
+            "preservesPitch",
+            "webkitPreservesPitch",
+            "mozPreservesPitch",
+        ] {
             let _ = js_sys::Reflect::set(&el, &JsValue::from_str(k), &JsValue::TRUE);
         }
         let failed = Rc::new(Cell::new(false));

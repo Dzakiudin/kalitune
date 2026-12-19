@@ -78,7 +78,14 @@ pub fn clamp_cx(cal: &mut Calibration, stage_w: f64) {
     cal.cx = cal.cx.clamp(-m, m);
 }
 
-pub fn apply_drag(cal: &mut Calibration, start: &Calibration, grab: Grab, dx: f64, dy: f64, stage_h: f64) {
+pub fn apply_drag(
+    cal: &mut Calibration,
+    start: &Calibration,
+    grab: Grab,
+    dx: f64,
+    dy: f64,
+    stage_h: f64,
+) {
     match grab {
         Grab::Move => drag_move(cal, start, dx, dy, stage_h),
         Grab::Resize(side) => drag_resize(cal, start, side, dx),
@@ -279,8 +286,14 @@ mod tests {
         let (l, r) = edge_xs(&c, SW);
         let hit_y = c.hit_y(SH);
         let y = hit_y - HANDLE_RISE;
-        assert_eq!(grab_at(&c, l + 5.0, y + 5.0, SW, SH), Grab::Resize(Side::Left));
-        assert_eq!(grab_at(&c, r - 20.0, y - 20.0, SW, SH), Grab::Resize(Side::Right));
+        assert_eq!(
+            grab_at(&c, l + 5.0, y + 5.0, SW, SH),
+            Grab::Resize(Side::Left)
+        );
+        assert_eq!(
+            grab_at(&c, r - 20.0, y - 20.0, SW, SH),
+            Grab::Resize(Side::Right)
+        );
         assert_eq!(grab_at(&c, r + 40.0, y, SW, SH), Grab::Move);
         assert_eq!(grab_at(&c, (l + r) / 2.0, y, SW, SH), Grab::Move);
         assert_eq!(grab_at(&c, l, hit_y + 100.0, SW, SH), Grab::Move);

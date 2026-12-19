@@ -31,7 +31,10 @@ fn make_video() -> Option<HtmlVideoElement> {
         "position:fixed;right:0;bottom:0;width:1px;height:1px;opacity:.02;pointer-events:none;z-index:-1",
     );
     for (src, mime) in [
-        (format!("data:video/webm;base64,{SILENCE_WEBM}"), "video/webm"),
+        (
+            format!("data:video/webm;base64,{SILENCE_WEBM}"),
+            "video/webm",
+        ),
         (format!("data:video/mp4;base64,{SILENCE_MP4}"), "video/mp4"),
     ] {
         let s = doc.create_element("source").ok()?;
