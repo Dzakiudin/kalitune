@@ -2,17 +2,17 @@
 
 use leptos::prelude::*;
 use leptos_router::components::{A, Route, Router, Routes};
-use leptos_router::hooks::use_params_map;
 use leptos_router::path;
 
 use crate::{
     api,
     errors::{ApiError, user_message},
     fmt::bilah_label,
+    practice::PracticePage,
 };
 
 /// Pesan galat + tombol "Coba lagi".
-fn error_view(e: &ApiError, retry: RwSignal<u32>) -> impl IntoView + use<> {
+pub(crate) fn error_view(e: &ApiError, retry: RwSignal<u32>) -> impl IntoView + use<> {
     let msg = user_message(e);
     view! {
         <div class="state">
@@ -28,7 +28,7 @@ pub fn App() -> impl IntoView {
         <Router>
             <Routes fallback=|| view! { <NotFound/> }>
                 <Route path=path!("/") view=SongList/>
-                <Route path=path!("/latihan/:id") view=PracticePlaceholder/>
+                <Route path=path!("/latihan/:id") view=PracticePage/>
             </Routes>
         </Router>
     }
@@ -84,33 +84,6 @@ fn SongList() -> impl IntoView {
                     })
                 }}
             </Suspense>
-        </main>
-    }
-}
-
-/// Sementara; diganti halaman latihan di Task 9.
-#[component]
-fn PracticePlaceholder() -> impl IntoView {
-    let params = use_params_map();
-    let attempt = RwSignal::new(0u32);
-    let song = LocalResource::new(move || {
-        attempt.get();
-        let id = params.read().get("id").unwrap_or_default();
-        async move { api::get_song(&id).await }
-    });
-
-    view! {
-        <header class="bar"><h1>"KaliTune"</h1></header>
-        <main class="wrap state">
-            <Suspense fallback=|| view! { <p>"Memuat lagu…"</p> }>
-                {move || {
-                    song.get().map(|res| match res {
-                        Ok(s) => view! { <p>{s.title}</p> }.into_any(),
-                        Err(e) => error_view(&e, attempt).into_any(),
-                    })
-                }}
-            </Suspense>
-            <A href="/" attr:class="btn">"Kembali"</A>
         </main>
     }
 }

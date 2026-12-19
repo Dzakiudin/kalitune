@@ -3,10 +3,21 @@ mod errors;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod fmt;
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod geom;
+
 #[cfg(target_arch = "wasm32")]
 mod api;
 #[cfg(target_arch = "wasm32")]
 mod app;
+#[cfg(target_arch = "wasm32")]
+mod audio;
+#[cfg(target_arch = "wasm32")]
+mod practice;
+#[cfg(target_arch = "wasm32")]
+mod stage;
+#[cfg(target_arch = "wasm32")]
+mod storage;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
