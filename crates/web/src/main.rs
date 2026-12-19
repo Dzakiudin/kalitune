@@ -7,6 +7,9 @@ mod fmt;
 mod geom;
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod avsync;
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod controls;
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -26,6 +29,8 @@ mod practice;
 mod stage;
 #[cfg(target_arch = "wasm32")]
 mod storage;
+#[cfg(target_arch = "wasm32")]
+mod wake;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {

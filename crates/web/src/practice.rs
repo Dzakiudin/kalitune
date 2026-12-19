@@ -12,7 +12,7 @@ use std::{
 use kalitune_core::{
     calib::Calibration,
     layout::{layout, tine_index},
-    player::{Mode, Player, beats_for},
+    player::{Mode, Player, audio_beat, beats_for},
     song::Song,
 };
 use leptos::{html, prelude::*};
@@ -27,7 +27,8 @@ use web_sys::{
 use crate::{
     api,
     app::error_view,
-    audio::Synth,
+    audio::{Backing, Synth},
+    avsync::{self, AudioPlan, DriftStat},
     calib_ops::{self, Grab},
     calib_panel::CalibPanel,
     controls::{
@@ -36,6 +37,7 @@ use crate::{
     },
     stage::{self, CalView},
     storage::{self, KEY_PREFS, cal_key},
+    wake,
 };
 
 /// Sinyal yang dibaca/ditulis loop rAF.
@@ -51,6 +53,10 @@ struct Ui {
     selected: RwSignal<Option<usize>>,
     /// Dinaikkan tiap kalibrasi berubah dari sisi panggung (seret, panah) agar panel menyegarkan diri.
     cal_tick: RwSignal<u32>,
+    /// Iringan gagal dimuat (pemberitahuan tidak memblokir).
+    audio_failed: RwSignal<bool>,
+    /// Teks bacaan `?debug=1`.
+    debug_text: RwSignal<String>,
 }
 
 /// Seretan kalibrasi yang sedang berjalan: apa yang dipegang, titik awal, dan kalibrasi awal.
@@ -88,6 +94,18 @@ impl Drop for Listener {
     }
 }
 
+/// Penjaga keluar halaman: membuang `Rt` (audio iringan ikut lepas) dan mematikan video penjaga layar.
+struct Leave(Shared);
+
+impl Drop for Leave {
+    fn drop(&mut self) {
+        if let Ok(mut rt) = self.0.try_borrow_mut() {
+            *rt = None;
+        }
+        wake::keep_awake(false);
+    }
+}
+
 /// State yang hidup selama halaman latihan terbuka.
 pub(crate) struct Rt {
     song: Song,
@@ -110,6 +128,17 @@ pub(crate) struct Rt {
     /// Panggung belum terukur saat setup (0 px): bawaan dan `lead` dihitung saat ukuran pertama.
     deferred_init: bool,
     observer: Option<(ResizeObserver, Closure<dyn FnMut()>)>,
+    /// Iringan audio (None bila lagu tanpa audio).
+    backing: Option<Backing>,
+    backing_on: bool,
+    /// Audio harus di-seek ke posisi ketukan sekarang (seek, ulang, loop, lepas tunggu).
+    backing_pending: bool,
+    /// Frame berturut-turut dengan audio sebagai jam.
+    clocked_frames: u32,
+    debug: bool,
+    drift: DriftStat,
+    frames: u32,
+    debug_obj: Option<js_sys::Object>,
 }
 
 impl Drop for Rt {
@@ -126,6 +155,76 @@ type FrameCb = Closure<dyn FnMut(f64)>;
 impl Rt {
     fn lead(&self) -> f64 {
         self.cal.hit_y(self.h) / self.cal.ppb + 0.5
+    }
+
+    /// Atur audio untuk frame ini; true bila audio sedang berjalan sehingga menjadi jam pemutar.
+    /// Posisi ketukan tidak dimajukan di sini.
+    fn audio_pre(&mut self, playing: bool) -> bool {
+        let Some(b) = &self.backing else { return false };
+        if !self.backing_on || b.failed() {
+            b.pause();
+            return false;
+        }
+        b.set_rate(self.player.speed);
+        if !playing || self.player.waiting {
+            b.pause();
+            // Dijeda saat menunggu: lepas penantian harus men-seek audio ke ketukan kelompok itu.
+            if self.player.waiting {
+                self.backing_pending = true;
+            }
+            return false;
+        }
+        if !b.ready() {
+            return false; // belum siap: jam internal
+        }
+        match avsync::plan_audio(self.player.beat, self.song.offset_sec, 0.0, self.song.bpm, b.duration()) {
+            AudioPlan::Hold => {
+                b.pause();
+                self.backing_pending = true;
+                false
+            }
+            AudioPlan::Play(t) => {
+                if self.backing_pending || b.paused() {
+                    b.seek_sec(t);
+                    b.play();
+                    self.backing_pending = false;
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    fn debug_report(&mut self, clocked: bool) {
+        let Some(b) = &self.backing else { return };
+        let t = b.time_sec();
+        let drift = avsync::drift_ms(self.player.beat, t, self.song.offset_sec, 0.0, self.song.bpm);
+        // Lewati transien awal setelah audio mulai/seek.
+        if clocked && self.clocked_frames >= 15 {
+            self.drift.add(drift);
+        }
+        if let Some(o) = &self.debug_obj {
+            for (k, v) in [
+                ("drift", drift),
+                ("max", self.drift.max_abs_ms),
+                ("n", f64::from(self.drift.samples)),
+                ("t", t),
+                ("beat", self.player.beat),
+                ("speed", self.player.speed),
+                ("clocked", if clocked { 1.0 } else { 0.0 }),
+                ("waiting", if self.player.waiting { 1.0 } else { 0.0 }),
+                ("paused", if b.paused() { 1.0 } else { 0.0 }),
+            ] {
+                let _ = js_sys::Reflect::set(o, &k.into(), &v.into());
+            }
+        }
+    }
+
+    fn debug_drift_now(&self) -> f64 {
+        self.backing.as_ref().map_or(0.0, |b| {
+            avsync::drift_ms(self.player.beat, b.time_sec(), self.song.offset_sec, 0.0, self.song.bpm)
+        })
     }
 
     fn ensure_audio(&mut self) {
@@ -173,6 +272,7 @@ impl Rt {
             storage::save(&cal_key(self.cal.keys), &self.cal);
             let lead = self.lead();
             self.player.restart(lead);
+            self.backing_pending = true;
             return;
         }
         let before = self.cal.clone();
@@ -259,14 +359,45 @@ impl Rt {
 
     /// Satu frame; true bila lagu selesai.
     fn frame(&mut self, now: f64, playing: bool) -> bool {
+        let clocked = self.audio_pre(playing);
+        self.clocked_frames = if clocked { self.clocked_frames + 1 } else { 0 };
         let dt = self
             .last
             .map_or(0.0, |l| ((now - l) / 1000.0).clamp(0.0, 0.1));
         self.last = Some(now);
         let mut ended = false;
         if playing {
-            let d = beats_for(dt, self.song.bpm, self.player.speed);
-            for k in self.player.advance(&self.song, d) {
+            let prev = self.player.beat;
+            let audio_t = self.backing.as_ref().filter(|_| clocked).map(Backing::time_sec);
+            let fired = match audio_t {
+                Some(t) => {
+                    let target = audio_beat(t, self.song.offset_sec, 0.0, self.song.bpm);
+                    self.player.sync_to(&self.song, target)
+                }
+                None => {
+                    let d = beats_for(dt, self.song.bpm, self.player.speed);
+                    self.player.advance(&self.song, d)
+                }
+            };
+            if self.player.beat < prev - 1e-9 {
+                // loop melingkar (atau seek mundur): audio ikut pindah sekarang juga
+                self.backing_pending = true;
+                self.clocked_frames = 0;
+                if let Some(b) = &self.backing
+                    && clocked
+                    && let AudioPlan::Play(t) = avsync::plan_audio(
+                        self.player.beat,
+                        self.song.offset_sec,
+                        0.0,
+                        self.song.bpm,
+                        b.duration(),
+                    )
+                {
+                    b.seek_sec(t);
+                    self.backing_pending = false;
+                }
+            }
+            for k in fired {
                 if let Some(lane) = tine_index(self.cal.keys, self.song.notes[k].pitch) {
                     self.pluck_lane(lane);
                 }
@@ -274,8 +405,12 @@ impl Rt {
             if self.player.ended(&self.song) {
                 let lead = self.lead();
                 self.player.restart(lead);
+                self.backing_pending = true;
                 ended = true;
             }
+        }
+        if self.debug {
+            self.debug_report(clocked);
         }
         for f in &mut self.flash {
             *f = (*f - dt * 3.0).max(0.0);
@@ -308,7 +443,14 @@ fn missing_notes(song: &Song, keys: u8) -> usize {
         .count()
 }
 
-fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared, prefs: Prefs) {
+fn setup(
+    canvas: HtmlCanvasElement,
+    song: Song,
+    shared: &Shared,
+    prefs: Prefs,
+    backing: Option<Backing>,
+    debug: bool,
+) {
     let Some(ctx) = canvas
         .get_context("2d")
         .ok()
@@ -362,7 +504,24 @@ fn setup(canvas: HtmlCanvasElement, song: Song, shared: &Shared, prefs: Prefs) {
         drag: None,
         deferred_init,
         observer: None,
+        backing,
+        backing_on: prefs.iringan,
+        backing_pending: true,
+        clocked_frames: 0,
+        debug,
+        drift: DriftStat::default(),
+        frames: 0,
+        debug_obj: debug.then(|| {
+            let o = js_sys::Object::new();
+            if let Some(w) = web_sys::window() {
+                let _ = js_sys::Reflect::set(&w, &"__kt".into(), &o);
+            }
+            o
+        }),
     };
+    if let Some(b) = &rt.backing {
+        b.set_volume(prefs.volume);
+    }
     *shared.borrow_mut() = Some(rt);
 
     let sh = shared.clone();
@@ -399,6 +558,17 @@ fn start_loop(shared: Shared, alive: Arc<AtomicBool>, ui: Ui) {
             let pct = speed_to_pct(rt.player.speed);
             if ui.speed_pct.get_untracked() != pct {
                 ui.speed_pct.set(pct);
+            }
+            if rt.debug {
+                rt.frames = rt.frames.wrapping_add(1);
+                if rt.frames % 6 == 0 {
+                    ui.debug_text.set(format!(
+                        "drift {:+.1} ms · maks {:.1} ms · n {}",
+                        rt.debug_drift_now(),
+                        rt.drift.max_abs_ms,
+                        rt.drift.samples
+                    ));
+                }
             }
             let f = progress_fraction(rt.player.beat, rt.len);
             if (ui.progress.get_untracked() - f).abs() > 0.0005 {
@@ -482,11 +652,15 @@ fn PracticeView(song: Song) -> impl IntoView {
         per_tine: RwSignal::new(false),
         selected: RwSignal::new(None),
         cal_tick: RwSignal::new(0),
+        audio_failed: RwSignal::new(false),
+        debug_text: RwSignal::new(String::new()),
     };
     let playing = ui.playing;
     let speed_pct = ui.speed_pct;
     let wait_mode = RwSignal::new(prefs.mode == ModePref::Wait);
     let sound = RwSignal::new(prefs.sound);
+    let iringan = RwSignal::new(prefs.iringan);
+    let volume = RwSignal::new(prefs.volume);
     let bar_hidden = RwSignal::new(false);
     let loop_open = RwSignal::new(false);
     let loop_a = RwSignal::new(None::<f64>);
@@ -500,15 +674,33 @@ fn PracticeView(song: Song) -> impl IntoView {
     let title = song.title.clone();
     let song_keys = song.keys;
     let len = song.len_beats();
+    let debug = web_sys::window()
+        .and_then(|w| w.location().search().ok())
+        .is_some_and(|q| avsync::has_debug_flag(&q));
+    let has_audio = avsync::pick_track(&song.audio).is_some();
+    let backing = avsync::pick_track(&song.audio).and_then(|kind| {
+        let url = format!("/api/songs/{}/audio/{kind}", song.id);
+        let failed = ui.audio_failed;
+        Backing::load(&url, move || failed.set(true))
+    });
 
     {
         let shared = shared.clone();
         let alive = alive.clone();
         canvas_ref.on_load(move |canvas| {
-            setup(canvas, song, &shared, prefs);
+            setup(canvas, song, &shared, prefs, backing, debug);
             start_loop(shared, alive, ui);
         });
     }
+    // Halaman ditinggalkan: lepas iringan (lewat Rt) dan hentikan video penjaga layar.
+    let leave = StoredValue::new_local(Leave(shared.clone()));
+    let _ = leave;
+    // Video senyap diputar mulai Main pertama (gestur pengguna), dihentikan saat halaman ditinggalkan.
+    Effect::new(move |_| {
+        if playing.get() {
+            wake::keep_awake(true);
+        }
+    });
     on_cleanup({
         let alive = alive.clone();
         move || alive.store(false, Ordering::Relaxed)
@@ -561,6 +753,7 @@ fn PracticeView(song: Song) -> impl IntoView {
                 if action == KeyAction::Restart {
                     let lead = rt.lead();
                     rt.player.restart(lead);
+                    rt.backing_pending = true;
                 } else if rt.player.release() {
                     playing.set(true);
                 } else if action == KeyAction::ReleaseOrToggle {
@@ -588,6 +781,8 @@ fn PracticeView(song: Song) -> impl IntoView {
                 },
                 speed_pct: user_tempo.get_untracked(),
                 sound: sound.get_untracked(),
+                iringan: iringan.get_untracked(),
+                volume: volume.get_untracked(),
             },
         );
     };
@@ -624,6 +819,7 @@ fn PracticeView(song: Song) -> impl IntoView {
                 rt.ensure_audio();
                 let lead = rt.lead();
                 rt.player.restart(lead);
+                rt.backing_pending = true;
             });
             blur_active();
         }
@@ -679,6 +875,34 @@ fn PracticeView(song: Song) -> impl IntoView {
             });
             save_prefs();
             blur_active();
+        }
+    };
+
+    let on_iringan = {
+        let shared = shared.clone();
+        move |_| {
+            iringan.update(|v| *v = !*v);
+            let on = iringan.get_untracked();
+            with_rt(&shared, |rt| {
+                rt.backing_on = on;
+                rt.backing_pending = true;
+            });
+            save_prefs();
+            blur_active();
+        }
+    };
+
+    let on_volume = {
+        let shared = shared.clone();
+        move |ev| {
+            let v = event_target_value(&ev).parse::<u32>().unwrap_or(80).min(100);
+            volume.set(v);
+            with_rt(&shared, |rt| {
+                if let Some(b) = &rt.backing {
+                    b.set_volume(v);
+                }
+            });
+            save_prefs();
         }
     };
 
@@ -763,6 +987,7 @@ fn PracticeView(song: Song) -> impl IntoView {
                 rt.ensure_audio();
                 let b = seek_beat(f, rt.len);
                 rt.player.seek(&rt.song, b);
+                rt.backing_pending = true;
             });
         }
     };
@@ -886,6 +1111,23 @@ fn PracticeView(song: Song) -> impl IntoView {
                     <button class="btn small" on:click=on_sound>
                         {move || if sound.get() { "Suara: nyala" } else { "Suara: mati" }}
                     </button>
+                    {has_audio.then(|| view! {
+                        <button class="btn small" on:click=on_iringan>
+                            {move || if iringan.get() { "Iringan: nyala" } else { "Iringan: mati" }}
+                        </button>
+                        <label class="tempo">
+                            "Volume iringan"
+                            <input
+                                type="range"
+                                min="0"
+                                max="100"
+                                step="5"
+                                prop:value=move || volume.get().to_string()
+                                on:input=on_volume
+                                on:change=move |_| blur_active()
+                            />
+                        </label>
+                    })}
                     <button class="btn small" on:click=on_calibrate>"Kalibrasi"</button>
                     <button class="btn small" on:click=move |_| { loop_open.update(|o| *o = !*o); blur_active(); }>
                         "Loop"
@@ -934,6 +1176,10 @@ fn PracticeView(song: Song) -> impl IntoView {
                     cal_tick=ui.cal_tick
                     song_keys=song_keys
                 />
+                <div class="notice" class:hidden=move || !ui.audio_failed.get()>
+                    "Iringan gagal dimuat"
+                </div>
+                <div class="debugbox" class:hidden=!debug>{move || ui.debug_text.get()}</div>
                 <button
                     class="btn small show-bar"
                     class:hidden=move || !bar_hidden.get()

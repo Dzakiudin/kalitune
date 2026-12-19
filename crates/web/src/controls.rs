@@ -112,6 +112,10 @@ pub struct Prefs {
     pub mode: ModePref,
     pub speed_pct: u32,
     pub sound: bool,
+    /// Iringan audio menyala (hanya berpengaruh bila lagu punya audio).
+    pub iringan: bool,
+    /// Volume iringan 0..100.
+    pub volume: u32,
 }
 
 impl Default for Prefs {
@@ -120,6 +124,8 @@ impl Default for Prefs {
             mode: ModePref::Run,
             speed_pct: 100,
             sound: true,
+            iringan: true,
+            volume: 80,
         }
     }
 }
@@ -129,6 +135,7 @@ impl Prefs {
     pub fn sanitized(mut self) -> Self {
         let p = self.speed_pct.clamp(SPEED_MIN, SPEED_MAX);
         self.speed_pct = (p + SPEED_STEP / 2) / SPEED_STEP * SPEED_STEP;
+        self.volume = self.volume.min(100);
         self
     }
 }
@@ -215,6 +222,8 @@ mod tests {
             mode: ModePref::Wait,
             speed_pct: 60,
             sound: false,
+            iringan: false,
+            volume: 35,
         };
         let back: Prefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(back, p);
@@ -228,7 +237,12 @@ mod tests {
             .speed_pct,
             150
         );
+        assert_eq!(Prefs { volume: 400, ..d }.sanitized().volume, 100);
         assert_eq!(Prefs { speed_pct: 3, ..d }.sanitized().speed_pct, 25);
+        // setelan lama (tanpa iringan/volume) tetap terbaca
+        let old: Prefs = serde_json::from_str(r#"{"mode":"wait","speed_pct":60,"sound":false}"#).unwrap();
+        assert_eq!((old.mode, old.speed_pct, old.sound), (ModePref::Wait, 60, false));
+        assert_eq!((old.iringan, old.volume), (true, 80));
         assert_eq!(Prefs { speed_pct: 62, ..d }.sanitized().speed_pct, 60);
     }
 }

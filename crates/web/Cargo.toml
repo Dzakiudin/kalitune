@@ -19,6 +19,8 @@ web-sys = { version = "0.3", features = [
     "ResizeObserver", "ResizeObserverEntry", "HtmlDetailsElement",
     "AudioContext", "AudioContextState", "AudioDestinationNode", "AudioNode", "AudioParam",
     "GainNode", "OscillatorNode", "OscillatorType",
+    "HtmlMediaElement", "HtmlAudioElement", "HtmlVideoElement", "Location", "CssStyleDeclaration",
+    "HtmlCollection", "Node",
 ] }
 
 [dependencies]
