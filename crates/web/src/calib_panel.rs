@@ -128,11 +128,15 @@ pub fn CalibPanel(
     per_tine: RwSignal<bool>,
     selected: RwSignal<Option<usize>>,
     cal_tick: RwSignal<u32>,
-    song_keys: u8,
+    song_keys: RwSignal<u8>,
 ) -> impl IntoView {
     let ed = Editor {
         shared: StoredValue::new_local(shared),
-        snap: RwSignal::new(Calibration::default_for(800.0, 300.0, song_keys)),
+        snap: RwSignal::new(Calibration::default_for(
+            800.0,
+            300.0,
+            song_keys.get_untracked(),
+        )),
     };
     let snap = ed.snap;
     let mini = RwSignal::new(false);
@@ -268,8 +272,8 @@ pub fn CalibPanel(
                         <option value="10">"10 bilah"</option>
                     </select>
                 </div>
-                <p class="note" class:hidden=move || snap.get().keys == song_keys>
-                    {format!("Lagu ini untuk {song_keys} bilah")}
+                <p class="note" class:hidden=move || snap.get().keys == song_keys.get()>
+                    {move || format!("Lagu ini untuk {} bilah", song_keys.get())}
                 </p>
                 <div class="row">
                     <span>"Lebar total"</span>

@@ -15,6 +15,9 @@ mod controls;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod calib_ops;
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod live;
+
 mod studio;
 
 #[cfg(target_arch = "wasm32")]

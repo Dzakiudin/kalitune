@@ -15,7 +15,7 @@ pub struct Info {
     pub qr_svg: String,
 }
 
-fn encode_id(id: &str) -> String {
+pub(crate) fn encode_id(id: &str) -> String {
     String::from(js_sys::encode_uri_component(id))
 }
 

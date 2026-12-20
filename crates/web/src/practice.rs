@@ -1,7 +1,7 @@
 //! Halaman latihan: memiliki state, loop rAF, dan pointer. Gambar ada di `stage`.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{
         Arc,
@@ -15,9 +15,9 @@ use kalitune_core::{
     player::{Mode, Player, audio_beat, beats_for},
     song::Song,
 };
-use leptos::{html, prelude::*};
+use leptos::{html, prelude::*, task::spawn_local};
 use leptos_router::components::A;
-use leptos_router::hooks::use_params_map;
+use leptos_router::hooks::{use_navigate, use_params_map};
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{
     CanvasRenderingContext2d, Element, EventTarget, HtmlCanvasElement, KeyboardEvent, PointerEvent,
@@ -35,6 +35,8 @@ use crate::{
         self, KeyAction, ModePref, Prefs, SPEED_MAX, SPEED_MIN, SPEED_STEP, loop_range,
         progress_fraction, ramp_for, round_half, seek_beat, speed_to_pct,
     },
+    errors::ApiError,
+    live::{self, LiveCtx, ReloadKind},
     stage::{self, CalView},
     storage::{self, KEY_PREFS, cal_key},
     wake,
@@ -521,6 +523,94 @@ impl Rt {
         }
         ended
     }
+
+    /// Ganti lagu di dalam runtime yang sedang berjalan tanpa mereset kalibrasi
+    /// (kecuali jumlah bilah lagu berubah 17 <-> 10, yang memuat kalibrasi jumlah bilah baru).
+    fn reload_song(
+        &mut self,
+        mut song: Song,
+        volume: u32,
+        loop_a: Option<f64>,
+        loop_b: Option<f64>,
+    ) -> ReloadResult {
+        song.sort_notes();
+        let keys_changed = song.keys != self.song.keys;
+        if keys_changed {
+            let saved =
+                storage::load::<Calibration>(&cal_key(song.keys)).filter(|c| c.keys == song.keys);
+            let had_saved = saved.is_some();
+            let mut cal =
+                saved.unwrap_or_else(|| Calibration::default_for(self.w, self.h, song.keys));
+            if self.measured() {
+                cal.clamp(self.w, self.h);
+                if !had_saved {
+                    storage::save(&cal_key(cal.keys), &cal);
+                }
+            }
+            self.deferred_init = !self.measured() && !had_saved;
+            self.cal = cal;
+            self.flash = vec![0.0; self.cal.keys as usize];
+            self.selected = None;
+            self.drag = None;
+        }
+
+        let new_len = song.len_beats();
+        let clamped_beat = live::clamp_beat_for_reload(self.player.beat, new_len);
+        let (next_a, next_b) = live::retain_loop_for_len(loop_a, loop_b, new_len);
+
+        let backing = load_backing(&song);
+        if let Some(b) = &backing {
+            b.set_volume(volume);
+            b.set_rate(self.player.speed);
+        }
+        let has_audio = backing.is_some();
+
+        let title = song.title.clone();
+        let keys = song.keys;
+        self.song = song;
+        self.len = new_len;
+        self.missing = missing_notes(&self.song, self.cal.keys);
+        self.player.loop_ab = loop_range(next_a, next_b);
+        self.player.seek(&self.song, clamped_beat);
+        // Lepas iringan lama (jeda + hapus src lewat Drop) lalu pasang yang baru.
+        self.backing = backing;
+        self.backing_pending = true;
+        self.clocked_frames = 0;
+        self.was_clock = false;
+        self.stall_sec = 0.0;
+        self.slow = false;
+        self.drift = DriftStat::default();
+
+        ReloadResult {
+            title,
+            keys,
+            len: new_len,
+            has_audio,
+            keys_changed,
+            loop_a: next_a,
+            loop_b: next_b,
+        }
+    }
+}
+
+struct ReloadResult {
+    title: String,
+    keys: u8,
+    len: f64,
+    has_audio: bool,
+    keys_changed: bool,
+    loop_a: Option<f64>,
+    loop_b: Option<f64>,
+}
+
+fn load_backing(song: &Song) -> Option<Backing> {
+    avsync::pick_track(&song.audio).and_then(|kind| {
+        Backing::load(&format!(
+            "/api/songs/{}/audio/{kind}?rev={}",
+            api::encode_id(&song.id),
+            song.rev
+        ))
+    })
 }
 
 fn missing_notes(song: &Song, keys: u8) -> usize {
@@ -683,12 +773,31 @@ fn start_loop(shared: Shared, alive: Arc<AtomicBool>, ui: Ui) {
 
 #[component]
 pub fn PracticePage() -> impl IntoView {
+    let live = expect_context::<LiveCtx>();
     let params = use_params_map();
     let attempt = RwSignal::new(0u32);
     let song = LocalResource::new(move || {
         attempt.get();
         let id = params.read().get("id").unwrap_or_default();
         async move { api::get_song(&id).await }
+    });
+
+    // Jika pemuatan awal gagal (belum ada PracticeView), event Open/Reconnect ikut mencoba lagi.
+    let last_err_seq = Cell::new(live.song_reload.get_untracked().map_or(0, |r| r.seq));
+    Effect::new(move |_| {
+        let Some(req) = live.song_reload.get() else {
+            return;
+        };
+        if req.seq <= last_err_seq.get() {
+            return;
+        }
+        last_err_seq.set(req.seq);
+        if matches!(song.get_untracked(), Some(Err(_))) {
+            let cur_id = params.read_untracked().get("id").unwrap_or_default();
+            if req.id.as_deref().is_none_or(|id| id == cur_id) {
+                attempt.update(|n| *n = n.wrapping_add(1));
+            }
+        }
     });
 
     view! {
@@ -765,15 +874,16 @@ fn PracticeView(song: Song) -> impl IntoView {
     let canvas_ref = NodeRef::<html::Canvas>::new();
     let shared: Shared = Rc::new(RefCell::new(None));
     let alive = Arc::new(AtomicBool::new(true));
-    let title = song.title.clone();
-    let song_keys = song.keys;
-    let len = song.len_beats();
+    let song_id = song.id.clone();
+    let initial_rev = song.rev;
+    let title = RwSignal::new(song.title.clone());
+    let song_keys = RwSignal::new(song.keys);
+    let song_len = RwSignal::new(song.len_beats());
     let debug = web_sys::window()
         .and_then(|w| w.location().search().ok())
         .is_some_and(|q| avsync::has_debug_flag(&q));
-    let backing = avsync::pick_track(&song.audio)
-        .and_then(|kind| Backing::load(&format!("/api/songs/{}/audio/{kind}", song.id)));
-    let has_audio = backing.is_some();
+    let backing = load_backing(&song);
+    let has_audio = RwSignal::new(backing.is_some());
 
     {
         let shared = shared.clone();
@@ -781,6 +891,100 @@ fn PracticeView(song: Song) -> impl IntoView {
         canvas_ref.on_load(move |canvas| {
             setup(canvas, song, &shared, prefs, backing, debug);
             start_loop(shared, alive, ui);
+        });
+    }
+    // Muat ulang lagu di tempat saat Studio menyimpan perubahan, menekan "Coba di HP" pada lagu
+    // yang sama, atau EventSource tersambung ulang setelah galat.
+    {
+        let live = expect_context::<LiveCtx>();
+        let navigate = use_navigate();
+        let last_seq = Cell::new(live.song_reload.get_untracked().map_or(0, |r| r.seq));
+        let current_rev = Rc::new(Cell::new(initial_rev));
+        let reload_gen = Rc::new(Cell::new(0u64));
+        let shared = shared.clone();
+        let alive = alive.clone();
+        Effect::new(move |_| {
+            let Some(req) = live.song_reload.get() else {
+                return;
+            };
+            if req.seq <= last_seq.get() {
+                return;
+            }
+            last_seq.set(req.seq);
+            if let Some(target_id) = &req.id
+                && target_id != &song_id
+            {
+                return;
+            }
+            let cur_rev = with_rt(&shared, |rt| rt.song.rev).unwrap_or_else(|| current_rev.get());
+            let incoming_rev = match req.kind {
+                ReloadKind::Changed(rev) => Some(rev),
+                ReloadKind::Open | ReloadKind::Reconnect => None,
+            };
+            if !live::should_reload_rev(cur_rev, incoming_rev) {
+                return;
+            }
+            let my_gen = reload_gen.get().wrapping_add(1);
+            reload_gen.set(my_gen);
+            let kind = req.kind;
+            let shared = shared.clone();
+            let alive = alive.clone();
+            let song_id = song_id.clone();
+            let current_rev = current_rev.clone();
+            let reload_gen = reload_gen.clone();
+            let navigate = navigate.clone();
+            spawn_local(async move {
+                match api::get_song(&song_id).await {
+                    Ok(new_song) => {
+                        if !alive.load(Ordering::Relaxed) || reload_gen.get() != my_gen {
+                            return;
+                        }
+                        let cur_rev =
+                            with_rt(&shared, |rt| rt.song.rev).unwrap_or_else(|| current_rev.get());
+                        let apply = match kind {
+                            ReloadKind::Changed(_) => new_song.rev > cur_rev,
+                            ReloadKind::Reconnect => new_song.rev != cur_rev,
+                            ReloadKind::Open => true,
+                        };
+                        if !apply {
+                            return;
+                        }
+                        let new_rev = new_song.rev;
+                        let vol = volume.get_untracked();
+                        let la = loop_a.get_untracked();
+                        let lb = loop_b.get_untracked();
+                        if let Some(res) =
+                            with_rt(&shared, |rt| rt.reload_song(new_song, vol, la, lb))
+                        {
+                            current_rev.set(new_rev);
+                            title.set(res.title);
+                            song_keys.set(res.keys);
+                            song_len.set(res.len);
+                            has_audio.set(res.has_audio);
+                            if res.loop_a != la {
+                                loop_a.set(res.loop_a);
+                            }
+                            if res.loop_b != lb {
+                                loop_b.set(res.loop_b);
+                            }
+                            if res.keys_changed {
+                                ui.selected.set(None);
+                                ui.cal_tick.update(|t| *t = t.wrapping_add(1));
+                            }
+                        }
+                    }
+                    Err(ApiError::Status(404, _)) => {
+                        if !alive.load(Ordering::Relaxed) || reload_gen.get() != my_gen {
+                            return;
+                        }
+                        live.list_notice
+                            .set(Some(live::MSG_DELETED_ON_LAPTOP.to_string()));
+                        live.bump_list();
+                        navigate("/", Default::default());
+                    }
+                    Err(_) => {}
+                }
+            });
         });
     }
     // Halaman ditinggalkan: lepas iringan (lewat Rt) dan hentikan video penjaga layar.
@@ -1177,13 +1381,16 @@ fn PracticeView(song: Song) -> impl IntoView {
         }
     };
 
-    let band_style = move || match loop_range(loop_a.get(), loop_b.get()) {
-        Some((a, b)) => format!(
-            "left:{:.3}%;width:{:.3}%;display:block",
-            progress_fraction(a, len) * 100.0,
-            (progress_fraction(b, len) - progress_fraction(a, len)) * 100.0
-        ),
-        None => "display:none".to_string(),
+    let band_style = move || {
+        let len = song_len.get();
+        match loop_range(loop_a.get(), loop_b.get()) {
+            Some((a, b)) => format!(
+                "left:{:.3}%;width:{:.3}%;display:block",
+                progress_fraction(a, len) * 100.0,
+                (progress_fraction(b, len) - progress_fraction(a, len)) * 100.0
+            ),
+            None => "display:none".to_string(),
+        }
     };
     let marker_text = move || {
         let f = |v: Option<f64>| v.map_or("–".to_string(), |b| format!("{b}"));
@@ -1199,7 +1406,7 @@ fn PracticeView(song: Song) -> impl IntoView {
             <div class="controls" class:hidden=move || bar_hidden.get()>
                 <header class="bar slim">
                     <A href="/" attr:class="btn small">"Kembali"</A>
-                    <h1>{title}</h1>
+                    <h1>{move || title.get()}</h1>
                     <button class="btn small" prop:disabled=move || ui.calibrating.get() on:click=on_play>
                         {move || if playing.get() { "Jeda" } else { "Main" }}
                     </button>
@@ -1223,23 +1430,25 @@ fn PracticeView(song: Song) -> impl IntoView {
                     <button class="btn small" on:click=on_sound>
                         {move || if sound.get() { "Suara: nyala" } else { "Suara: mati" }}
                     </button>
-                    {has_audio.then(|| view! {
-                        <button class="btn small" on:click=on_iringan>
-                            {move || if iringan.get() { "Iringan: nyala" } else { "Iringan: mati" }}
-                        </button>
-                        <label class="tempo">
-                            "Volume iringan"
-                            <input
-                                type="range"
-                                min="0"
-                                max="100"
-                                step="5"
-                                prop:value=move || volume.get().to_string()
-                                on:input=on_volume
-                                on:change=move |_| { save_prefs(); blur_active(); }
-                            />
-                        </label>
-                    })}
+                    <button
+                        class="btn small"
+                        class:hidden=move || !has_audio.get()
+                        on:click=on_iringan
+                    >
+                        {move || if iringan.get() { "Iringan: nyala" } else { "Iringan: mati" }}
+                    </button>
+                    <label class="tempo" class:hidden=move || !has_audio.get()>
+                        "Volume iringan"
+                        <input
+                            type="range"
+                            min="0"
+                            max="100"
+                            step="5"
+                            prop:value=move || volume.get().to_string()
+                            on:input=on_volume
+                            on:change=move |_| { save_prefs(); blur_active(); }
+                        />
+                    </label>
                     <button class="btn small" on:click=on_calibrate>"Kalibrasi"</button>
                     <button class="btn small" on:click=move |_| { loop_open.update(|o| *o = !*o); blur_active(); }>
                         "Loop"
