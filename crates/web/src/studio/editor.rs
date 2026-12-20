@@ -29,6 +29,7 @@ use super::{
     merge_server_audio,
     playback::{
         PlaybackRt, TrackChoice, default_track_choice, follow_playhead_beat0, resolve_track,
+        start_beat_for_play,
     },
     prevent_window_file_drop, studio_error_message,
     timeline::{
@@ -714,7 +715,15 @@ fn start_playback(shared: &SharedRt, ui: EditorUi) {
             return;
         }
         rt.sync_backing_for_choice();
-        let ph = rt.playhead;
+        let end = rt.playback.song_end_beat(&rt.doc.song);
+        let ph = start_beat_for_play(rt.playhead, end);
+        if (ph - rt.playhead).abs() > 1e-6 {
+            rt.playhead = ph;
+            if let Some(next_b0) = follow_playhead_beat0(ph, &rt.view, rt.css_w) {
+                rt.view.beat0 = next_b0;
+            }
+            sync_ui(&rt, ui);
+        }
         rt.playback.start(ph);
         rt.playback.audio_msg()
     };
@@ -856,7 +865,8 @@ pub(super) fn on_audio_replaced(
             &rt.saved_audio_semitones,
             Some(kind),
         );
-        rt.doc.set_server_state(saved.rev, merged.tracks);
+        rt.doc.set_server_files(saved.rev, &saved.audio);
+        rt.doc.song.audio = merged.tracks;
         rt.saved_audio_semitones = saved.audio.iter().map(|t| (t.kind, t.semitones)).collect();
         rt.bump_audio_ver(kind);
         rt.waveform_cache.retain(|(k, _)| k.0 != kind);
@@ -887,7 +897,8 @@ fn on_audio_deleted(shared: &SharedRt, ui: EditorUi, kind: AudioKind, saved: Son
             &rt.saved_audio_semitones,
             None,
         );
-        rt.doc.set_server_state(saved.rev, merged.tracks);
+        rt.doc.set_server_files(saved.rev, &saved.audio);
+        rt.doc.song.audio = merged.tracks;
         rt.saved_audio_semitones = saved.audio.iter().map(|t| (t.kind, t.semitones)).collect();
         rt.bump_audio_ver(kind);
         rt.waveform_cache.retain(|(k, _)| k.0 != kind);

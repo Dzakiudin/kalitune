@@ -81,6 +81,20 @@ impl Doc {
         }
     }
 
+    /// Perbarui `rev` serta daftar jenis & nama file audio dari server pada lagu aktif dan
+    /// semua snapshot undo/redo, sambil mempertahankan `semitones` masing-masing snapshot
+    /// untuk jenis trek yang sudah dimilikinya. Snapshot yang belum memiliki suatu jenis trek
+    /// mengambil nilai `semitones` server (dijepit −12..=12). Tidak mengubah `state_id`/dirty.
+    pub fn set_server_files(&mut self, rev: u64, audio: &[AudioTrack]) {
+        rebuild_audio_preserving_semitones(&mut self.song, rev, audio);
+        for snap in &mut self.undo {
+            rebuild_audio_preserving_semitones(&mut snap.song, rev, audio);
+        }
+        for snap in &mut self.redo {
+            rebuild_audio_preserving_semitones(&mut snap.song, rev, audio);
+        }
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(mut prev) = self.undo.pop_back() else {
             return false;
@@ -447,6 +461,26 @@ impl Doc {
             }
         }
     }
+}
+
+fn rebuild_audio_preserving_semitones(target: &mut Song, rev: u64, server_audio: &[AudioTrack]) {
+    target.rev = rev;
+    let prev = std::mem::take(&mut target.audio);
+    target.audio = server_audio
+        .iter()
+        .map(|st| {
+            let semitones = prev
+                .iter()
+                .find(|lt| lt.kind == st.kind)
+                .map_or(st.semitones, |lt| lt.semitones)
+                .clamp(-12, 12);
+            AudioTrack {
+                kind: st.kind,
+                file: st.file.clone(),
+                semitones,
+            }
+        })
+        .collect();
 }
 
 #[cfg(test)]
@@ -821,5 +855,148 @@ mod tests {
         assert_eq!(doc.song.notes[1].beat, 5.0);
         // Indeks 2 dibuang karena di luar rentang; not awal (beat 5.0) sekarang di indeks 1.
         assert_eq!(doc.sel, BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn server_files_keep_snapshot_semitones() {
+        let mut song = empty_song();
+        song.notes = vec![note(0.0, 1.0, 60)];
+        song.audio.push(AudioTrack {
+            kind: AudioKind::Original,
+            file: "original.wav".into(),
+            semitones: 0,
+        });
+        let mut doc = Doc::new(song);
+
+        doc.apply_transpose(2);
+        assert_eq!(doc.song.notes[0].pitch, 62);
+        assert_eq!(doc.song.audio[0].semitones, 2);
+
+        // Server mengembalikan daftar trek setelah unggah/ubah file (semitones server masih 0).
+        doc.set_server_files(
+            3,
+            &[
+                AudioTrack {
+                    kind: AudioKind::Original,
+                    file: "original.wav".into(),
+                    semitones: 0,
+                },
+                AudioTrack {
+                    kind: AudioKind::Backing,
+                    file: "backing.wav".into(),
+                    semitones: 0,
+                },
+            ],
+        );
+        assert_eq!(doc.song.rev, 3);
+        assert_eq!(doc.song.audio[0].semitones, 2);
+        assert_eq!(doc.song.audio[1].semitones, 0);
+
+        // Urungkan transposisi: not kembali ke 60 dan Original kembali ke 0 (bukan tertinggal di +2).
+        assert!(doc.undo());
+        assert_eq!(doc.song.rev, 3);
+        assert_eq!(doc.song.notes[0].pitch, 60);
+        assert_eq!(doc.song.audio[0].semitones, 0);
+        assert_eq!(doc.song.audio[1].semitones, 0);
+
+        // Ulangi transposisi: Original kembali ke +2.
+        assert!(doc.redo());
+        assert_eq!(doc.song.rev, 3);
+        assert_eq!(doc.song.notes[0].pitch, 62);
+        assert_eq!(doc.song.audio[0].semitones, 2);
+    }
+
+    #[test]
+    fn server_files_add_and_remove_kinds() {
+        let mut song = empty_song();
+        song.notes = vec![note(0.0, 1.0, 60)];
+        song.audio.push(AudioTrack {
+            kind: AudioKind::Original,
+            file: "original.wav".into(),
+            semitones: 0,
+        });
+        song.audio.push(AudioTrack {
+            kind: AudioKind::Backing,
+            file: "backing.wav".into(),
+            semitones: 0,
+        });
+        let mut doc = Doc::new(song);
+        doc.apply_transpose(2);
+        doc.apply_transpose(1);
+        assert!(doc.undo()); // sekarang di +2, redo punya +3, undo punya 0
+
+        // Hapus Backing dan ganti ekstensi Original -> Backing hilang di semua snapshot.
+        doc.set_server_files(
+            5,
+            &[AudioTrack {
+                kind: AudioKind::Original,
+                file: "original.mp3".into(),
+                semitones: 0,
+            }],
+        );
+        assert_eq!(doc.song.audio.len(), 1);
+        assert_eq!(doc.song.audio[0].file, "original.mp3");
+        assert_eq!(doc.song.audio[0].semitones, 2);
+
+        assert!(doc.undo());
+        assert_eq!(doc.song.audio.len(), 1);
+        assert_eq!(doc.song.audio[0].file, "original.mp3");
+        assert_eq!(doc.song.audio[0].semitones, 0);
+
+        assert!(doc.redo());
+        assert!(doc.redo());
+        assert_eq!(doc.song.audio.len(), 1);
+        assert_eq!(doc.song.audio[0].semitones, 3);
+
+        // Tambah kembali Backing (dengan nilai di luar rentang untuk uji clamp -12..=12).
+        doc.set_server_files(
+            6,
+            &[
+                AudioTrack {
+                    kind: AudioKind::Original,
+                    file: "original.mp3".into(),
+                    semitones: 0,
+                },
+                AudioTrack {
+                    kind: AudioKind::Backing,
+                    file: "backing.ogg".into(),
+                    semitones: 20,
+                },
+            ],
+        );
+        assert_eq!(doc.song.audio.len(), 2);
+        assert_eq!(doc.song.audio[0].semitones, 3);
+        assert_eq!(doc.song.audio[1].semitones, 12);
+
+        assert!(doc.undo());
+        assert_eq!(doc.song.audio.len(), 2);
+        assert_eq!(doc.song.audio[0].semitones, 2);
+        assert_eq!(doc.song.audio[1].semitones, 12);
+    }
+
+    #[test]
+    fn server_files_does_not_change_dirty() {
+        let mut song = empty_song();
+        song.notes = vec![note(0.0, 1.0, 60)];
+        let mut doc = Doc::new(song);
+        assert!(!doc.dirty());
+
+        doc.set_server_files(
+            2,
+            &[AudioTrack {
+                kind: AudioKind::Original,
+                file: "original.wav".into(),
+                semitones: 0,
+            }],
+        );
+        assert!(!doc.dirty());
+        assert_eq!(doc.song.rev, 2);
+
+        doc.apply_transpose(1);
+        assert!(doc.dirty());
+        doc.set_server_files(3, &[]);
+        assert!(doc.dirty());
+        assert_eq!(doc.song.rev, 3);
+        assert!(doc.song.audio.is_empty());
     }
 }

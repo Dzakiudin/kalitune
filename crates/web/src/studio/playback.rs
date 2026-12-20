@@ -153,6 +153,21 @@ pub fn advance_triggers(notes: &[Note], last_trigger_beat: f64, target_beat: f64
     }
 }
 
+/// Posisi mulai pemutaran: kembali ke `0.0` jika playhead sudah di/melewati akhir lagu.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn start_beat_for_play(playhead: f64, song_end: f64) -> f64 {
+    let ph = if playhead.is_finite() {
+        playhead.max(0.0)
+    } else {
+        0.0
+    };
+    if song_end.is_finite() && song_end > 0.0 && ph >= song_end - 1e-6 {
+        0.0
+    } else {
+        ph
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod rt {
     use kalitune_core::{
@@ -450,6 +465,18 @@ mod rt {
             })
         }
 
+        /// Akhir lagu dalam ketukan: `max(akhir not, durasi iringan bila diketahui)`.
+        pub fn song_end_beat(&self, song: &Song) -> f64 {
+            let notes_end = song.len_beats();
+            let audio_end = self
+                .backing
+                .as_ref()
+                .and_then(Backing::duration)
+                .map(|d| audio_beat(d, song.offset_sec, 0.0, song.bpm))
+                .unwrap_or(0.0);
+            notes_end.max(audio_end)
+        }
+
         /// Maju satu frame pemutaran: jalankan jam, petik not yang dilewati, dan hitung drift debug.
         pub fn step(&mut self, now_ms: f64, song: &Song, playhead: f64) -> StepOut {
             let dt = self
@@ -504,14 +531,7 @@ mod rt {
                 None
             };
 
-            let notes_end = song.len_beats();
-            let audio_end = self
-                .backing
-                .as_ref()
-                .and_then(Backing::duration)
-                .map(|d| audio_beat(d, song.offset_sec, 0.0, song.bpm))
-                .unwrap_or(0.0);
-            let song_end = notes_end.max(audio_end);
+            let song_end = self.song_end_beat(song);
             // Jika tidak ada not dan iringan tidak aktif (durasi tak ada), berhenti seketika;
             // jika ada, berhenti saat playhead mencapai max(akhir not, akhir audio jika diketahui).
             let has_backing = self.backing.is_some();
@@ -671,5 +691,13 @@ mod tests {
         assert_eq!(s3.pitches, vec![67]);
         let s4 = advance_triggers(&notes, s3.next_cursor, 1.25);
         assert!(s4.pitches.is_empty());
+    }
+
+    #[test]
+    fn start_beat_rewinds_at_or_past_end() {
+        assert_eq!(start_beat_for_play(4.0, 16.0), 4.0);
+        assert_eq!(start_beat_for_play(16.0, 16.0), 0.0);
+        assert_eq!(start_beat_for_play(20.0, 16.0), 0.0);
+        assert_eq!(start_beat_for_play(0.0, 0.0), 0.0);
     }
 }
