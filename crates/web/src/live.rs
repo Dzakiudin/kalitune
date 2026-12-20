@@ -2,7 +2,10 @@
 //! Bagian murni (`LiveEvent`, `parse_event`, dan pembantu rute/reload) dikompilasi di host
 //! agar bisa diuji lewat `cargo test`; bagian `EventSource` khusus `wasm32`.
 
+use kalitune_core::song::{AudioKind, AudioTrack};
 use serde::Deserialize;
+
+use crate::avsync;
 
 /// Pesan yang ditampilkan di daftar lagu saat lagu yang sedang dilatih dihapus di laptop.
 pub const MSG_DELETED_ON_LAPTOP: &str = "Lagu ini dihapus di laptop.";
@@ -81,9 +84,42 @@ pub fn retain_loop_for_len(
     if ok(a) && ok(b) { (a, b) } else { (None, None) }
 }
 
+/// Pilih trek iringan memakai `avsync::pick_track`, mengembalikan nama path API dan `&AudioTrack`.
+pub fn picked_track(tracks: &[AudioTrack]) -> Option<(&'static str, &AudioTrack)> {
+    let kind_name = avsync::pick_track(tracks)?;
+    let kind = match kind_name {
+        "backing" => AudioKind::Backing,
+        "original" => AudioKind::Original,
+        _ => return None,
+    };
+    tracks
+        .iter()
+        .find(|t| t.kind == kind)
+        .map(|t| (kind_name, t))
+}
+
+/// Benar jika trek iringan terpilih tidak berubah (jenis, file, dan semitones sama) sehingga
+/// elemen `Backing` lama bisa dipertahankan tanpa mengunduh ulang.
+pub fn backing_unchanged(old: Option<&AudioTrack>, new: Option<&AudioTrack>) -> bool {
+    match (old, new) {
+        (Some(a), Some(b)) => a.kind == b.kind && a.file == b.file && a.semitones == b.semitones,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Kunci query cache-busting berdasarkan trek (`file` + `semitones`), bukan revisi lagu,
+/// agar edit not tidak memicu unduh ulang dan cache browser tetap terpakai antar kunjungan.
+pub fn audio_cache_key(track: &AudioTrack) -> String {
+    format!("{}:{}", track.file, track.semitones)
+}
+
 #[cfg(target_arch = "wasm32")]
 mod wasm {
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     use leptos::prelude::*;
     use leptos_router::hooks::{use_location, use_navigate};
@@ -92,6 +128,57 @@ mod wasm {
 
     use super::{LiveEvent, MSG_DELETED_ON_LAPTOP, is_studio_path, parse_event, practice_song_id};
     use crate::api;
+
+    /// Jeda (ms) sebelum membuat ulang `EventSource` bila koneksi masuk status `CLOSED`.
+    const RECONNECT_CLOSED_DELAY_MS: i32 = 3000;
+
+    /// Timer satu kali (RAII): dibatalkan otomatis saat dibuang atau dijadwalkan ulang.
+    pub(crate) struct Timer {
+        id: Option<i32>,
+        _cb: Option<Closure<dyn FnMut()>>,
+    }
+
+    impl Timer {
+        pub(crate) fn new() -> Self {
+            Timer {
+                id: None,
+                _cb: None,
+            }
+        }
+
+        pub(crate) fn cancel(&mut self) {
+            if let (Some(id), Some(win)) = (self.id.take(), web_sys::window()) {
+                win.clear_timeout_with_handle(id);
+            }
+            self._cb = None;
+        }
+
+        pub(crate) fn schedule(&mut self, delay_ms: i32, f: impl FnOnce() + 'static) {
+            self.cancel();
+            let Some(win) = web_sys::window() else {
+                return;
+            };
+            let mut f = Some(f);
+            let cb = Closure::<dyn FnMut()>::new(move || {
+                if let Some(f) = f.take() {
+                    f();
+                }
+            });
+            if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                delay_ms,
+            ) {
+                self.id = Some(id);
+                self._cb = Some(cb);
+            }
+        }
+    }
+
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            self.cancel();
+        }
+    }
 
     /// Alasan permintaan muat ulang lagu pada halaman latihan aktif.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +217,10 @@ mod wasm {
                 song_reload: RwSignal::new(None),
                 next_seq: StoredValue::new(0),
             }
+        }
+
+        pub fn current_seq(&self) -> u64 {
+            self.next_seq.with_value(|n| *n)
         }
 
         pub fn bump_list(&self) {
@@ -190,10 +281,68 @@ mod wasm {
         }
     }
 
-    fn connect(
+    /// Pemilik koneksi `EventSource` + timer sambung ulang bila koneksi masuk status `CLOSED`.
+    struct LiveManager {
+        conn: Option<LiveConnection>,
+        reconnect_timer: Timer,
+        alive: bool,
+    }
+
+    impl LiveManager {
+        fn shutdown(&mut self) {
+            self.alive = false;
+            self.reconnect_timer.cancel();
+            self.conn.take();
+        }
+    }
+
+    impl Drop for LiveManager {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
+    fn start_connection(
+        mgr: Rc<RefCell<LiveManager>>,
         live: LiveCtx,
         location: leptos_router::location::Location,
         navigate: impl Fn(&str, leptos_router::NavigateOptions) + Clone + 'static,
+        initial_had_error: bool,
+    ) {
+        let conn = connect(
+            mgr.clone(),
+            live,
+            location.clone(),
+            navigate.clone(),
+            initial_had_error,
+        );
+        let old = {
+            let Ok(mut m) = mgr.try_borrow_mut() else {
+                return;
+            };
+            if !m.alive {
+                return;
+            }
+            let prev = m.conn.take();
+            m.conn = conn;
+            if m.conn.is_none() {
+                let mgr_retry = mgr.clone();
+                m.reconnect_timer
+                    .schedule(RECONNECT_CLOSED_DELAY_MS, move || {
+                        start_connection(mgr_retry, live, location, navigate, true);
+                    });
+            }
+            prev
+        };
+        drop(old);
+    }
+
+    fn connect(
+        mgr: Rc<RefCell<LiveManager>>,
+        live: LiveCtx,
+        location: leptos_router::location::Location,
+        navigate: impl Fn(&str, leptos_router::NavigateOptions) + Clone + 'static,
+        initial_had_error: bool,
     ) -> Option<LiveConnection> {
         let source = match EventSource::new("/api/events") {
             Ok(es) => es,
@@ -203,12 +352,33 @@ mod wasm {
             }
         };
         let target: EventTarget = source.clone().into();
-        let had_error = Rc::new(Cell::new(false));
+        let had_error = Rc::new(Cell::new(initial_had_error));
+        let closed_scheduled = Rc::new(Cell::new(false));
 
         let on_error = {
             let had_error = had_error.clone();
+            let closed_scheduled = closed_scheduled.clone();
+            let source_err = source.clone();
+            let mgr_err = mgr.clone();
+            let location_err = location.clone();
+            let navigate_err = navigate.clone();
             EventListener::add(target.clone(), "error", move |_| {
                 had_error.set(true);
+                if source_err.ready_state() == EventSource::CLOSED
+                    && !closed_scheduled.replace(true)
+                {
+                    let mgr_retry = mgr_err.clone();
+                    let loc_retry = location_err.clone();
+                    let nav_retry = navigate_err.clone();
+                    if let Ok(mut m) = mgr_err.try_borrow_mut()
+                        && m.alive
+                    {
+                        m.reconnect_timer
+                            .schedule(RECONNECT_CLOSED_DELAY_MS, move || {
+                                start_connection(mgr_retry, live, loc_retry, nav_retry, true);
+                            });
+                    }
+                }
             })
         };
 
@@ -288,21 +458,39 @@ mod wasm {
         let live = expect_context::<LiveCtx>();
         let location = use_location();
         let navigate = use_navigate();
-        let conn = StoredValue::new_local(connect(live, location, navigate));
+        let mgr = Rc::new(RefCell::new(LiveManager {
+            conn: None,
+            reconnect_timer: Timer::new(),
+            alive: true,
+        }));
+        start_connection(mgr.clone(), live, location, navigate, false);
+        let holder = StoredValue::new_local(mgr);
         on_cleanup(move || {
-            conn.update_value(|c| {
-                c.take();
+            holder.with_value(|m| {
+                if let Ok(mut guard) = m.try_borrow_mut() {
+                    guard.shutdown();
+                }
             });
         });
     }
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) use wasm::Timer;
+#[cfg(target_arch = "wasm32")]
 pub use wasm::{LiveCtx, LiveListener, ReloadKind};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn track(kind: AudioKind, file: &str, semitones: i8) -> AudioTrack {
+        AudioTrack {
+            kind,
+            file: file.into(),
+            semitones,
+        }
+    }
 
     #[test]
     fn parse_open() {
@@ -384,5 +572,44 @@ mod tests {
         assert_eq!(retain_loop_for_len(Some(2.0), Some(6.0), 4.0), (None, None));
         assert_eq!(retain_loop_for_len(Some(5.0), None, 4.0), (None, None));
         assert_eq!(retain_loop_for_len(None, None, 4.0), (None, None));
+    }
+
+    #[test]
+    fn backing_unchanged_checks_kind_file_and_semitones() {
+        let orig = track(AudioKind::Original, "original.mp3", 0);
+        let orig_same = track(AudioKind::Original, "original.mp3", 0);
+        let orig_shifted = track(AudioKind::Original, "original.mp3", 2);
+        let orig_renamed = track(AudioKind::Original, "original.wav", 0);
+        let back = track(AudioKind::Backing, "backing.mp3", 0);
+
+        assert!(backing_unchanged(Some(&orig), Some(&orig_same)));
+        assert!(backing_unchanged(None, None));
+        assert!(!backing_unchanged(Some(&orig), Some(&orig_shifted)));
+        assert!(!backing_unchanged(Some(&orig), Some(&orig_renamed)));
+        assert!(!backing_unchanged(Some(&orig), None));
+        assert!(!backing_unchanged(None, Some(&orig)));
+        assert!(!backing_unchanged(Some(&orig), Some(&back)));
+    }
+
+    #[test]
+    fn picked_track_and_cache_key() {
+        let orig = track(AudioKind::Original, "original.mp3", 0);
+        let back = track(AudioKind::Backing, "backing.wav", -3);
+
+        assert_eq!(picked_track(&[]), None);
+        assert_eq!(
+            picked_track(std::slice::from_ref(&orig)),
+            Some(("original", &orig))
+        );
+        assert_eq!(
+            picked_track(&[orig.clone(), back.clone()]),
+            Some(("backing", &back))
+        );
+        assert_eq!(audio_cache_key(&orig), "original.mp3:0");
+        assert_eq!(audio_cache_key(&back), "backing.wav:-3");
+        assert_ne!(
+            audio_cache_key(&orig),
+            audio_cache_key(&track(AudioKind::Original, "original.mp3", 1))
+        );
     }
 }

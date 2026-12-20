@@ -558,12 +558,10 @@ impl Rt {
         let clamped_beat = live::clamp_beat_for_reload(self.player.beat, new_len);
         let (next_a, next_b) = live::retain_loop_for_len(loop_a, loop_b, new_len);
 
-        let backing = load_backing(&song);
-        if let Some(b) = &backing {
-            b.set_volume(volume);
-            b.set_rate(self.player.speed);
-        }
-        let has_audio = backing.is_some();
+        let keep_backing = live::backing_unchanged(
+            live::picked_track(&self.song.audio).map(|(_, t)| t),
+            live::picked_track(&song.audio).map(|(_, t)| t),
+        );
 
         let title = song.title.clone();
         let keys = song.keys;
@@ -572,14 +570,27 @@ impl Rt {
         self.missing = missing_notes(&self.song, self.cal.keys);
         self.player.loop_ab = loop_range(next_a, next_b);
         self.player.seek(&self.song, clamped_beat);
-        // Lepas iringan lama (jeda + hapus src lewat Drop) lalu pasang yang baru.
-        self.backing = backing;
-        self.backing_pending = true;
-        self.clocked_frames = 0;
-        self.was_clock = false;
-        self.stall_sec = 0.0;
-        self.slow = false;
-        self.drift = DriftStat::default();
+        if keep_backing {
+            // Iringan tidak berubah: pertahankan elemen Backing yang ada, cukup seek ulang
+            // pada frame berikutnya bila tempo/offset berubah.
+            self.backing_pending = true;
+            self.clocked_frames = 0;
+        } else {
+            let backing = load_backing(&self.song);
+            if let Some(b) = &backing {
+                b.set_volume(volume);
+                b.set_rate(self.player.speed);
+            }
+            // Lepas iringan lama (jeda + hapus src lewat Drop) lalu pasang yang baru.
+            self.backing = backing;
+            self.backing_pending = true;
+            self.clocked_frames = 0;
+            self.was_clock = false;
+            self.stall_sec = 0.0;
+            self.slow = false;
+            self.drift = DriftStat::default();
+        }
+        let has_audio = self.backing.is_some();
 
         ReloadResult {
             title,
@@ -593,6 +604,9 @@ impl Rt {
     }
 }
 
+/// Jeda (ms) sebelum mencoba sekali lagi saat muat ulang lagu gagal (non-404).
+const RELOAD_RETRY_DELAY_MS: i32 = 1000;
+
 struct ReloadResult {
     title: String,
     keys: u8,
@@ -604,13 +618,108 @@ struct ReloadResult {
 }
 
 fn load_backing(song: &Song) -> Option<Backing> {
-    avsync::pick_track(&song.audio).and_then(|kind| {
-        Backing::load(&format!(
-            "/api/songs/{}/audio/{kind}?rev={}",
-            api::encode_id(&song.id),
-            song.rev
-        ))
-    })
+    let (kind, track) = live::picked_track(&song.audio)?;
+    let key = live::audio_cache_key(track);
+    Backing::load(&format!(
+        "/api/songs/{}/audio/{kind}?v={}",
+        api::encode_id(&song.id),
+        api::encode_id(&key),
+    ))
+}
+
+type NavFn = Rc<dyn Fn(&str, leptos_router::NavigateOptions)>;
+
+#[derive(Clone)]
+struct ReloadEnv {
+    shared: Shared,
+    alive: Arc<AtomicBool>,
+    song_id: String,
+    current_rev: Rc<Cell<u64>>,
+    reload_gen: Rc<Cell<u64>>,
+    retry_timer: Rc<RefCell<live::Timer>>,
+    live: LiveCtx,
+    navigate: NavFn,
+    ui: Ui,
+    title: RwSignal<String>,
+    song_keys: RwSignal<u8>,
+    song_len: RwSignal<f64>,
+    has_audio: RwSignal<bool>,
+    volume: RwSignal<u32>,
+    loop_a: RwSignal<Option<f64>>,
+    loop_b: RwSignal<Option<f64>>,
+}
+
+fn spawn_reload(env: ReloadEnv, my_gen: u64, kind: ReloadKind, can_retry: bool) {
+    spawn_local(async move {
+        match api::get_song(&env.song_id).await {
+            Ok(new_song) => {
+                if !env.alive.load(Ordering::Relaxed) || env.reload_gen.get() != my_gen {
+                    return;
+                }
+                let cur_rev =
+                    with_rt(&env.shared, |rt| rt.song.rev).unwrap_or_else(|| env.current_rev.get());
+                let apply = match kind {
+                    ReloadKind::Changed(_) => new_song.rev > cur_rev,
+                    ReloadKind::Reconnect => new_song.rev != cur_rev,
+                    ReloadKind::Open => true,
+                };
+                if !apply {
+                    return;
+                }
+                let new_rev = new_song.rev;
+                let vol = env.volume.get_untracked();
+                let la = env.loop_a.get_untracked();
+                let lb = env.loop_b.get_untracked();
+                if let Some(res) = with_rt(&env.shared, |rt| rt.reload_song(new_song, vol, la, lb))
+                {
+                    env.current_rev.set(new_rev);
+                    env.title.set(res.title);
+                    env.song_keys.set(res.keys);
+                    env.song_len.set(res.len);
+                    env.has_audio.set(res.has_audio);
+                    if res.loop_a != la {
+                        env.loop_a.set(res.loop_a);
+                    }
+                    if res.loop_b != lb {
+                        env.loop_b.set(res.loop_b);
+                    }
+                    if res.keys_changed {
+                        env.ui.selected.set(None);
+                        env.ui.cal_tick.update(|t| *t = t.wrapping_add(1));
+                    }
+                }
+            }
+            Err(ApiError::Status(404, _)) => {
+                if !env.alive.load(Ordering::Relaxed) || env.reload_gen.get() != my_gen {
+                    return;
+                }
+                env.live
+                    .list_notice
+                    .set(Some(live::MSG_DELETED_ON_LAPTOP.to_string()));
+                env.live.bump_list();
+                (env.navigate)("/", Default::default());
+            }
+            Err(e) => {
+                if !env.alive.load(Ordering::Relaxed) || env.reload_gen.get() != my_gen {
+                    return;
+                }
+                leptos::logging::error!("gagal memuat ulang lagu {}: {e}", env.song_id);
+                if can_retry {
+                    let env_retry = env.clone();
+                    if let Ok(mut timer) = env.retry_timer.try_borrow_mut() {
+                        timer.schedule(RELOAD_RETRY_DELAY_MS, move || {
+                            if !env_retry.alive.load(Ordering::Relaxed)
+                                || env_retry.reload_gen.get() != my_gen
+                            {
+                                return;
+                            }
+                            spawn_reload(env_retry, my_gen, kind, false);
+                        });
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn missing_notes(song: &Song, keys: u8) -> usize {
@@ -778,8 +887,9 @@ pub fn PracticePage() -> impl IntoView {
     let attempt = RwSignal::new(0u32);
     let song = LocalResource::new(move || {
         attempt.get();
+        let fetch_seq = live.current_seq();
         let id = params.read().get("id").unwrap_or_default();
-        async move { api::get_song(&id).await }
+        async move { (fetch_seq, api::get_song(&id).await) }
     });
 
     // Jika pemuatan awal gagal (belum ada PracticeView), event Open/Reconnect ikut mencoba lagi.
@@ -792,7 +902,7 @@ pub fn PracticePage() -> impl IntoView {
             return;
         }
         last_err_seq.set(req.seq);
-        if matches!(song.get_untracked(), Some(Err(_))) {
+        if matches!(song.get_untracked(), Some((_, Err(_)))) {
             let cur_id = params.read_untracked().get("id").unwrap_or_default();
             if req.id.as_deref().is_none_or(|id| id == cur_id) {
                 attempt.update(|n| *n = n.wrapping_add(1));
@@ -806,8 +916,8 @@ pub fn PracticePage() -> impl IntoView {
             <main class="wrap state"><p>"Memuat lagu…"</p></main>
         }>
             {move || {
-                song.get().map(|res| match res {
-                    Ok(s) => view! { <PracticeView song=s/> }.into_any(),
+                song.get().map(|(fetch_seq, res)| match res {
+                    Ok(s) => view! { <PracticeView song=s fetched_at_seq=fetch_seq/> }.into_any(),
                     Err(e) => view! {
                         <header class="bar slim"><h1>"KaliTune"</h1></header>
                         <main class="wrap state">
@@ -843,7 +953,7 @@ fn is_fullscreen() -> bool {
 }
 
 #[component]
-fn PracticeView(song: Song) -> impl IntoView {
+fn PracticeView(song: Song, fetched_at_seq: u64) -> impl IntoView {
     let prefs = storage::load::<Prefs>(KEY_PREFS)
         .unwrap_or_default()
         .sanitized();
@@ -895,14 +1005,32 @@ fn PracticeView(song: Song) -> impl IntoView {
     }
     // Muat ulang lagu di tempat saat Studio menyimpan perubahan, menekan "Coba di HP" pada lagu
     // yang sama, atau EventSource tersambung ulang setelah galat.
+    let retry_timer = Rc::new(RefCell::new(live::Timer::new()));
+    let retry_timer_guard = StoredValue::new_local(retry_timer.clone());
     {
         let live = expect_context::<LiveCtx>();
-        let navigate = use_navigate();
-        let last_seq = Cell::new(live.song_reload.get_untracked().map_or(0, |r| r.seq));
-        let current_rev = Rc::new(Cell::new(initial_rev));
-        let reload_gen = Rc::new(Cell::new(0u64));
-        let shared = shared.clone();
-        let alive = alive.clone();
+        let navigate: NavFn = Rc::new(use_navigate());
+        // Mulai dari 0 agar event Changed yang tiba saat pemuatan awal tidak terlewat;
+        // rev gating mengabaikan Changed lama, sedangkan Open/Reconnect sebelum fetch diabaikan.
+        let last_seq = Cell::new(0u64);
+        let reload_env = ReloadEnv {
+            shared: shared.clone(),
+            alive: alive.clone(),
+            song_id,
+            current_rev: Rc::new(Cell::new(initial_rev)),
+            reload_gen: Rc::new(Cell::new(0u64)),
+            retry_timer: retry_timer.clone(),
+            live,
+            navigate,
+            ui,
+            title,
+            song_keys,
+            song_len,
+            has_audio,
+            volume,
+            loop_a,
+            loop_b,
+        };
         Effect::new(move |_| {
             let Some(req) = live.song_reload.get() else {
                 return;
@@ -912,79 +1040,30 @@ fn PracticeView(song: Song) -> impl IntoView {
             }
             last_seq.set(req.seq);
             if let Some(target_id) = &req.id
-                && target_id != &song_id
+                && target_id != &reload_env.song_id
             {
                 return;
             }
-            let cur_rev = with_rt(&shared, |rt| rt.song.rev).unwrap_or_else(|| current_rev.get());
             let incoming_rev = match req.kind {
                 ReloadKind::Changed(rev) => Some(rev),
-                ReloadKind::Open | ReloadKind::Reconnect => None,
+                ReloadKind::Open | ReloadKind::Reconnect => {
+                    if req.seq <= fetched_at_seq {
+                        return;
+                    }
+                    None
+                }
             };
+            let cur_rev = with_rt(&reload_env.shared, |rt| rt.song.rev)
+                .unwrap_or_else(|| reload_env.current_rev.get());
             if !live::should_reload_rev(cur_rev, incoming_rev) {
                 return;
             }
-            let my_gen = reload_gen.get().wrapping_add(1);
-            reload_gen.set(my_gen);
-            let kind = req.kind;
-            let shared = shared.clone();
-            let alive = alive.clone();
-            let song_id = song_id.clone();
-            let current_rev = current_rev.clone();
-            let reload_gen = reload_gen.clone();
-            let navigate = navigate.clone();
-            spawn_local(async move {
-                match api::get_song(&song_id).await {
-                    Ok(new_song) => {
-                        if !alive.load(Ordering::Relaxed) || reload_gen.get() != my_gen {
-                            return;
-                        }
-                        let cur_rev =
-                            with_rt(&shared, |rt| rt.song.rev).unwrap_or_else(|| current_rev.get());
-                        let apply = match kind {
-                            ReloadKind::Changed(_) => new_song.rev > cur_rev,
-                            ReloadKind::Reconnect => new_song.rev != cur_rev,
-                            ReloadKind::Open => true,
-                        };
-                        if !apply {
-                            return;
-                        }
-                        let new_rev = new_song.rev;
-                        let vol = volume.get_untracked();
-                        let la = loop_a.get_untracked();
-                        let lb = loop_b.get_untracked();
-                        if let Some(res) =
-                            with_rt(&shared, |rt| rt.reload_song(new_song, vol, la, lb))
-                        {
-                            current_rev.set(new_rev);
-                            title.set(res.title);
-                            song_keys.set(res.keys);
-                            song_len.set(res.len);
-                            has_audio.set(res.has_audio);
-                            if res.loop_a != la {
-                                loop_a.set(res.loop_a);
-                            }
-                            if res.loop_b != lb {
-                                loop_b.set(res.loop_b);
-                            }
-                            if res.keys_changed {
-                                ui.selected.set(None);
-                                ui.cal_tick.update(|t| *t = t.wrapping_add(1));
-                            }
-                        }
-                    }
-                    Err(ApiError::Status(404, _)) => {
-                        if !alive.load(Ordering::Relaxed) || reload_gen.get() != my_gen {
-                            return;
-                        }
-                        live.list_notice
-                            .set(Some(live::MSG_DELETED_ON_LAPTOP.to_string()));
-                        live.bump_list();
-                        navigate("/", Default::default());
-                    }
-                    Err(_) => {}
-                }
-            });
+            if let Ok(mut t) = reload_env.retry_timer.try_borrow_mut() {
+                t.cancel();
+            }
+            let my_gen = reload_env.reload_gen.get().wrapping_add(1);
+            reload_env.reload_gen.set(my_gen);
+            spawn_reload(reload_env.clone(), my_gen, req.kind, true);
         });
     }
     // Halaman ditinggalkan: lepas iringan (lewat Rt) dan hentikan video penjaga layar.
@@ -998,7 +1077,14 @@ fn PracticeView(song: Song) -> impl IntoView {
     });
     on_cleanup({
         let alive = alive.clone();
-        move || alive.store(false, Ordering::Relaxed)
+        move || {
+            alive.store(false, Ordering::Relaxed);
+            retry_timer_guard.with_value(|t| {
+                if let Ok(mut guard) = t.try_borrow_mut() {
+                    guard.cancel();
+                }
+            });
+        }
     });
 
     // Pendengar window/document; dilepas saat pemilik komponen dibuang.
