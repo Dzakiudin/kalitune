@@ -10,6 +10,7 @@ use kalitune_server::{app_with_port, net};
 #[derive(Parser)]
 #[command(
     name = "kalitune",
+    version,
     about = "KaliTune: latihan kalimba di HP lewat Wi-Fi lokal"
 )]
 struct Cli {
