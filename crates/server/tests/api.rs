@@ -317,18 +317,20 @@ async fn put_rejects_bad_notes() {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("library")).unwrap();
     let base = lib.get("twinkle").unwrap();
-    let mutations: [fn(&mut Song); 5] = [
+    let note_mutations: [fn(&mut Song); 4] = [
         |s| s.notes[0].beat = f64::NAN,
         |s| s.notes[0].dur = 0.0,
         |s| s.notes[0].dur = f64::INFINITY,
         |s| s.notes[0].beat = -1.0,
-        |s| s.offset_sec = f64::INFINITY,
     ];
-    for m in mutations {
+    for m in note_mutations {
         let mut s = base.clone();
         m(&mut s);
-        assert!(matches!(lib.put(&s), Err(LibError::Invalid(_))));
+        assert_eq!(lib.put(&s), Err(LibError::InvalidNotes));
     }
+    let mut bad_offset = base.clone();
+    bad_offset.offset_sec = f64::INFINITY;
+    assert_eq!(lib.put(&bad_offset), Err(LibError::InvalidOffset));
     assert!(lib.put(&base).is_ok());
 }
 
@@ -652,6 +654,7 @@ async fn pitch_shift_without_ffmpeg_is_422_and_keeps_song() {
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["code"], "pitch_shift_failed");
+    assert_eq!(v["detail"], "no_ffmpeg");
     let err = v["error"].as_str().unwrap();
     assert_eq!(err, "Audio pitch shift failed: ffmpeg not found");
 
@@ -1162,4 +1165,100 @@ async fn error_codes_on_not_found_bad_id_empty_title_and_bad_rev() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["code"], "bad_rev");
+}
+
+#[tokio::test]
+async fn song_validation_and_json_error_codes() {
+    let (_d, app) = setup();
+
+    // invalid_json on malformed body
+    let req = Request::post("/api/songs")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{not valid json"))
+        .unwrap();
+    let (st, body) = send(&app, req).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "invalid_json");
+
+    // invalid_bpm on create
+    let (st, body) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/songs",
+            &json!({"title": "Bad BPM", "tab": "1 2", "bpm": 500, "keys": 17}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "invalid_bpm");
+
+    // invalid_keys on create
+    let (st, body) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/songs",
+            &json!({"title": "Bad Keys", "tab": "1 2", "bpm": 100, "keys": 12}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    // parse_tab with keys=12 produces empty notes -> empty_tab; test invalid_keys via PUT below.
+    assert_eq!(v["code"], "empty_tab");
+
+    let (_, song_bytes) = send(&app, get("/api/songs/twinkle")).await;
+    let base: Song = serde_json::from_slice(&song_bytes).unwrap();
+
+    // invalid_keys on PUT
+    let mut bad_keys = base.clone();
+    bad_keys.keys = 12;
+    let (st, body) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/twinkle",
+            &serde_json::to_value(&bad_keys).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "invalid_keys");
+
+    // invalid_notes on PUT
+    let mut bad_notes = base.clone();
+    bad_notes.notes[0].dur = 0.0;
+    let (st, body) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/twinkle",
+            &serde_json::to_value(&bad_notes).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "invalid_notes");
+
+    // unsupported_format on PUT includes numeric format field
+    let mut bad_fmt = base.clone();
+    bad_fmt.format = 2;
+    let (st, body) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/twinkle",
+            &serde_json::to_value(&bad_fmt).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "unsupported_format");
+    assert_eq!(v["format"], 2);
 }

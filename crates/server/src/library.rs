@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kalitune_core::presets::presets;
 use kalitune_core::tab::parse_tab;
-use kalitune_core::{AudioKind, AudioTrack, Song, SongSummary};
+use kalitune_core::{AudioKind, AudioTrack, Song, SongError, SongSummary};
 
 const SONG_FILE: &str = "song.json";
 const AUDIO_EXTS: [&str; 4] = ["mp3", "m4a", "wav", "ogg"];
@@ -28,6 +28,13 @@ pub enum LibError {
     BadSemitones,
     BadAudioExt,
     BadAudioFile,
+    UnsupportedFormat(u32),
+    InvalidBpm,
+    InvalidKeys,
+    InvalidOffset,
+    InvalidNotes,
+    InvalidSections,
+    InvalidJson(String),
     Invalid(String),
     Io(String),
 }
@@ -43,6 +50,13 @@ impl LibError {
             LibError::BadSemitones => "bad_semitones",
             LibError::BadAudioExt => "bad_audio_ext",
             LibError::BadAudioFile => "bad_audio_file",
+            LibError::UnsupportedFormat(_) => "unsupported_format",
+            LibError::InvalidBpm => "invalid_bpm",
+            LibError::InvalidKeys => "invalid_keys",
+            LibError::InvalidOffset => "invalid_offset",
+            LibError::InvalidNotes => "invalid_notes",
+            LibError::InvalidSections => "invalid_sections",
+            LibError::InvalidJson(_) => "invalid_json",
             LibError::Invalid(_) => "invalid",
             LibError::Io(_) => "io",
         }
@@ -62,8 +76,26 @@ impl fmt::Display for LibError {
             LibError::BadSemitones => write!(f, "semitones must be -12..12"),
             LibError::BadAudioExt => write!(f, "unsupported audio extension"),
             LibError::BadAudioFile => write!(f, "invalid audio file name"),
+            LibError::UnsupportedFormat(v) => write!(f, "unsupported song.json format {v}"),
+            LibError::InvalidBpm => write!(f, "bpm must be 20-300"),
+            LibError::InvalidKeys => write!(f, "keys must be 10 or 17"),
+            LibError::InvalidOffset => write!(f, "offset_sec must be finite"),
+            LibError::InvalidNotes => write!(f, "note beat and duration must be valid"),
+            LibError::InvalidSections => write!(f, "section beat must be finite and >= 0"),
+            LibError::InvalidJson(e) => write!(f, "invalid JSON: {e}"),
             LibError::Invalid(why) => write!(f, "{why}"),
             LibError::Io(e) => write!(f, "disk error: {e}"),
+        }
+    }
+}
+
+impl From<SongError> for LibError {
+    fn from(e: SongError) -> Self {
+        match e {
+            SongError::Json(msg) => LibError::InvalidJson(msg),
+            SongError::UnsupportedFormat(v) => LibError::UnsupportedFormat(v),
+            SongError::BpmOutOfRange => LibError::InvalidBpm,
+            SongError::UnsupportedKeys => LibError::InvalidKeys,
         }
     }
 }
@@ -178,33 +210,29 @@ fn audio_file_name(kind: AudioKind, ext: &str, bytes: &[u8], existing: &[String]
 }
 
 fn validate(song: &Song) -> Result<(), LibError> {
-    let bad = |why: &str| Err(LibError::Invalid(why.to_string()));
     if !valid_id(&song.id) {
         return Err(LibError::BadId);
     }
     if song.format != kalitune_core::FORMAT {
-        return bad("format must be 1");
+        return Err(LibError::UnsupportedFormat(song.format));
     }
     if !(song.bpm >= 20.0 && song.bpm <= 300.0) {
-        return bad("bpm must be 20-300");
+        return Err(LibError::InvalidBpm);
     }
     if song.keys != 10 && song.keys != 17 {
-        return bad("keys must be 10 or 17");
+        return Err(LibError::InvalidKeys);
     }
     if !song.offset_sec.is_finite() {
-        return bad("offset_sec must be finite");
+        return Err(LibError::InvalidOffset);
     }
     for n in &song.notes {
-        if !n.beat.is_finite() || n.beat < 0.0 {
-            return bad("note beat must be finite and >= 0");
-        }
-        if !n.dur.is_finite() || n.dur <= 0.0 {
-            return bad("note dur must be finite and > 0");
+        if !n.beat.is_finite() || n.beat < 0.0 || !n.dur.is_finite() || n.dur <= 0.0 {
+            return Err(LibError::InvalidNotes);
         }
     }
     for s in &song.sections {
         if !s.beat.is_finite() || s.beat < 0.0 {
-            return bad("section beat must be finite and >= 0");
+            return Err(LibError::InvalidSections);
         }
     }
     for t in &song.audio {
@@ -346,7 +374,7 @@ impl Library {
 
     pub fn get(&self, id: &str) -> Result<Song, LibError> {
         let text = fs::read_to_string(self.dir(id)?.join(SONG_FILE))?;
-        let song = Song::from_json(&text).map_err(|e| LibError::Invalid(e.to_string()))?;
+        let song = Song::from_json(&text)?;
         if song.id != id {
             return Err(LibError::Invalid(
                 "song.json id does not match folder".into(),

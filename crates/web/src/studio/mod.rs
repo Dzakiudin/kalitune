@@ -24,7 +24,7 @@ use kalitune_core::{AudioKind, AudioTrack};
 
 use crate::{
     errors::ApiError,
-    i18n::{Fmt, Lang, Str, server_code_message},
+    i18n::{ErrorExtra, Fmt, Lang, Str, server_code_message},
 };
 
 /// Lebar layar minimum Studio (desktop/laptop).
@@ -427,10 +427,22 @@ pub fn studio_error_message(lang: Lang, e: &ApiError) -> String {
         ApiError::Status {
             status,
             code,
+            detail,
+            raw,
+            format,
             message,
         } => {
             if let Some(c) = code.as_deref()
-                && let Some(loc) = server_code_message(lang, c, message)
+                && let Some(loc) = server_code_message(
+                    lang,
+                    c,
+                    ErrorExtra {
+                        detail: detail.as_deref(),
+                        raw: raw.as_deref(),
+                        format: *format,
+                        message,
+                    },
+                )
             {
                 return loc;
             }
@@ -1482,25 +1494,11 @@ mod tests {
             "Delete \"Twinkle\"? This cannot be undone."
         );
         assert_eq!(
-            studio_error_message(
-                Lang::Id,
-                &ApiError::Status {
-                    status: 409,
-                    code: Some("conflict".into()),
-                    message: "Song was modified elsewhere. Reload first.".into(),
-                }
-            ),
+            studio_error_message(Lang::Id, &ApiError::from_code(409, "conflict")),
             "Lagu sudah diubah di tempat lain. Muat ulang dulu."
         );
         assert_eq!(
-            studio_error_message(
-                Lang::En,
-                &ApiError::Status {
-                    status: 409,
-                    code: Some("conflict".into()),
-                    message: "Song was modified elsewhere. Reload first.".into(),
-                }
-            ),
+            studio_error_message(Lang::En, &ApiError::from_code(409, "conflict")),
             "This song was changed elsewhere. Reload first."
         );
         assert_eq!(
@@ -1509,6 +1507,9 @@ mod tests {
                 &ApiError::Status {
                     status: 404,
                     code: None,
+                    detail: None,
+                    raw: None,
+                    format: None,
                     message: String::new(),
                 }
             ),
@@ -1520,6 +1521,9 @@ mod tests {
                 &ApiError::Status {
                     status: 500,
                     code: Some("future_code".into()),
+                    detail: None,
+                    raw: None,
+                    format: None,
                     message: "disk full".into(),
                 }
             ),
@@ -1654,18 +1658,19 @@ mod tests {
         assert!(is_pitch_shift_error(&ApiError::Status {
             status: 422,
             code: Some("pitch_shift_failed".into()),
+            detail: Some("no_ffmpeg".into()),
+            raw: None,
+            format: None,
             message: "Audio pitch shift failed: ffmpeg not found".into(),
         }));
-        assert!(!is_pitch_shift_error(&ApiError::Status {
-            status: 422,
-            code: Some("bad_semitones".into()),
-            message: "semitones must be -12..12".into(),
-        }));
-        assert!(!is_pitch_shift_error(&ApiError::Status {
-            status: 500,
-            code: Some("pitch_shift_failed".into()),
-            message: "other".into(),
-        }));
+        assert!(!is_pitch_shift_error(&ApiError::from_code(
+            422,
+            "bad_semitones"
+        )));
+        assert!(!is_pitch_shift_error(&ApiError::from_code(
+            500,
+            "pitch_shift_failed"
+        )));
         assert!(!is_pitch_shift_error(&ApiError::Network("offline".into())));
     }
 }

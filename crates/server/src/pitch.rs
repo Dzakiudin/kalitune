@@ -17,13 +17,40 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PitchError {
     NoFfmpeg,
+    Timeout,
+    BadSemitones,
+    CacheWrite(String),
     Failed(String),
+}
+
+impl PitchError {
+    pub fn detail(&self) -> &'static str {
+        match self {
+            PitchError::NoFfmpeg => "no_ffmpeg",
+            PitchError::Timeout => "timeout",
+            PitchError::BadSemitones => "bad_semitones",
+            PitchError::CacheWrite(_) => "cache_write",
+            PitchError::Failed(_) => "failed",
+        }
+    }
+
+    pub fn raw_output(&self) -> Option<&str> {
+        match self {
+            PitchError::CacheWrite(msg) | PitchError::Failed(msg) if !msg.is_empty() => {
+                Some(msg.as_str())
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for PitchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PitchError::NoFfmpeg => write!(f, "ffmpeg not found"),
+            PitchError::Timeout => write!(f, "ffmpeg timed out"),
+            PitchError::BadSemitones => write!(f, "semitones must be -12..12"),
+            PitchError::CacheWrite(e) => write!(f, "failed to save cache: {e}"),
             PitchError::Failed(msg) => write!(f, "{msg}"),
         }
     }
@@ -70,7 +97,7 @@ fn render_with_timeout(
     timeout: Duration,
 ) -> Result<(), PitchError> {
     if !(-12..=12).contains(&semitones) {
-        return Err(PitchError::Failed("semitones must be -12..12".into()));
+        return Err(PitchError::BadSemitones);
     }
     let ratio = 2.0_f64.powf(f64::from(semitones) / 12.0);
     let filter = format!("rubberband=pitch={ratio:.8}");
@@ -123,7 +150,7 @@ fn render_with_timeout(
                         let _ = h.join();
                     }
                     let _ = fs::remove_file(&tmp);
-                    return Err(PitchError::Failed("ffmpeg timed out".into()));
+                    return Err(PitchError::Timeout);
                 }
                 std::thread::sleep(POLL_INTERVAL.min(deadline - now));
             }
@@ -151,7 +178,7 @@ fn render_with_timeout(
 
     if let Err(e) = fs::rename(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
-        return Err(PitchError::Failed(format!("failed to save cache: {e}")));
+        return Err(PitchError::CacheWrite(e.to_string()));
     }
     Ok(())
 }
@@ -247,7 +274,7 @@ mod tests {
 
         let err = render_with_timeout(&fake_ffmpeg, &src, &dst, 1, Duration::from_millis(150))
             .unwrap_err();
-        assert_eq!(err, PitchError::Failed("ffmpeg timed out".into()));
+        assert_eq!(err, PitchError::Timeout);
         assert!(!dst.exists());
     }
 }

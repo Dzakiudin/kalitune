@@ -159,16 +159,102 @@ mod ui {
     };
     use crate::{
         api,
-        i18n::{Fmt, LangCtx, Str, use_lang},
+        i18n::{Fmt, Lang, Str, use_lang},
         studio::{
             audio_kind_label,
             editor::{
                 EditorBanner, EditorUi, SharedRt, blur_active, on_audio_replaced, schedule_draw,
                 seek_playhead, sync_ui,
             },
-            format_bpm, safe_file_size, studio_error_message, validate_audio_file,
+            format_bpm, safe_file_size, validate_audio_file,
         },
     };
+
+    #[derive(Clone, PartialEq, Eq)]
+    enum TapStatus {
+        TapAgain,
+        Measured(String),
+        Applied(String),
+    }
+
+    impl TapStatus {
+        fn text(&self, lang: Lang) -> String {
+            match self {
+                TapStatus::TapAgain => lang.t(Str::TapAgain).to_string(),
+                TapStatus::Measured(bpm) => lang.fmt(Fmt::TapMeasured(bpm)),
+                TapStatus::Applied(bpm) => lang.fmt(Fmt::TapApplied(bpm)),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct TransposeStatus {
+        snapped: usize,
+        octave_moved: usize,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuantStatus {
+        Snapped,
+        AlreadyOnGrid,
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    enum ExportStatus {
+        Copied,
+        CopyManual,
+        Downloading(String),
+        DownloadFailed,
+    }
+
+    impl ExportStatus {
+        fn text(&self, lang: Lang) -> String {
+            match self {
+                ExportStatus::Copied => lang.t(Str::TabCopied).to_string(),
+                ExportStatus::CopyManual => lang.t(Str::CopyManual).to_string(),
+                ExportStatus::Downloading(name) => lang.fmt(Fmt::DownloadingFile(name)),
+                ExportStatus::DownloadFailed => lang.t(Str::DownloadFailed).to_string(),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum ImportStatus {
+        PasteFirst,
+        NoMatch(usize),
+        NoValidNotes,
+        Inserted {
+            count: usize,
+            playhead: f64,
+            skipped: usize,
+        },
+        Replaced {
+            count: usize,
+            skipped: usize,
+        },
+    }
+
+    impl ImportStatus {
+        fn text(&self, lang: Lang) -> String {
+            match *self {
+                ImportStatus::PasteFirst => lang.t(Str::PasteTabFirst).to_string(),
+                ImportStatus::NoMatch(missing) => lang.fmt(Fmt::ImportNoMatch(missing)),
+                ImportStatus::NoValidNotes => lang.t(Str::TabNoValidNotes).to_string(),
+                ImportStatus::Inserted {
+                    count,
+                    playhead,
+                    skipped,
+                } => lang.fmt(Fmt::ImportInserted {
+                    count,
+                    playhead,
+                    skipped,
+                }),
+                ImportStatus::Replaced { count, skipped } => {
+                    lang.fmt(Fmt::ImportReplaced { count, skipped })
+                }
+            }
+        }
+    }
 
     /// Unduh teks tab sebagai file `.txt` lalu lepas object URL.
     fn download_txt(filename: &str, text: &str) -> Result<(), ()> {
@@ -213,10 +299,9 @@ mod ui {
     /// Salin teks ke papan klip; jika tidak tersedia (mis. HTTP LAN), pilih teks textarea
     /// dan tampilkan pesan salin manual.
     fn copy_text_or_fallback(
-        lang: LangCtx,
         text: String,
         ta_ref: NodeRef<html::Textarea>,
-        status: RwSignal<Option<String>>,
+        status: RwSignal<Option<ExportStatus>>,
     ) {
         let clipboard: Option<Clipboard> = web_sys::window().and_then(|win| {
             let nav = win.navigator();
@@ -235,17 +320,17 @@ mod ui {
 
         let Some(clip) = clipboard else {
             select_export_textarea(&ta_ref);
-            status.set(Some(lang.get_untracked().t(Str::CopyManual).to_string()));
+            status.set(Some(ExportStatus::CopyManual));
             return;
         };
 
         let promise = clip.write_text(&text);
         spawn_local(async move {
             match JsFuture::from(promise).await {
-                Ok(_) => status.set(Some(lang.get_untracked().t(Str::TabCopied).to_string())),
+                Ok(_) => status.set(Some(ExportStatus::Copied)),
                 Err(_) => {
                     select_export_textarea(&ta_ref);
-                    status.set(Some(lang.get_untracked().t(Str::CopyManual).to_string()));
+                    status.set(Some(ExportStatus::CopyManual));
                 }
             }
         });
@@ -373,7 +458,7 @@ mod ui {
             StoredValue::new_local(Rc::new(RefCell::new(Vec::new())));
         let tap_timer: StoredValue<TapTimerGuard, LocalStorage> =
             StoredValue::new_local(TapTimerGuard(Rc::new(RefCell::new(None))));
-        let tap_status = RwSignal::new(Option::<String>::None);
+        let tap_status = RwSignal::new(Option::<TapStatus>::None);
 
         Effect::new(move |_| {
             let b = ui.bpm.get();
@@ -393,7 +478,7 @@ mod ui {
         });
 
         // State lokal pesan langkah transposisi terakhir (dibersihkan saat undo/redo)
-        let transpose_msg = RwSignal::new(Option::<String>::None);
+        let transpose_msg = RwSignal::new(Option::<TransposeStatus>::None);
         Effect::new(move |_| {
             let tick = ui.undo_tick.get();
             if tick > 0 {
@@ -403,17 +488,17 @@ mod ui {
 
         // State lokal kuantisasi (default 1/8 = 0.125)
         let quant_grid = RwSignal::new("0.125".to_string());
-        let quant_msg = RwSignal::new(Option::<String>::None);
+        let quant_msg = RwSignal::new(Option::<QuantStatus>::None);
 
         // State lokal ekspor/impor tab
         let export_open = RwSignal::new(false);
         let export_text = RwSignal::new(String::new());
         let export_skipped = RwSignal::new(0usize);
-        let export_status = RwSignal::new(Option::<String>::None);
+        let export_status = RwSignal::new(Option::<ExportStatus>::None);
         let export_ta_ref = NodeRef::<html::Textarea>::new();
 
         let import_src = RwSignal::new(String::new());
-        let import_msg = RwSignal::new(Option::<String>::None);
+        let import_msg = RwSignal::new(Option::<ImportStatus>::None);
 
         // Perbarui pratinjau ekspor tab otomatis bila panel ekspor sedang terbuka dan dokumen berubah.
         {
@@ -490,7 +575,7 @@ mod ui {
                     Some(bpm) => {
                         let label = format_bpm(bpm);
                         bpm_input.set(label.clone());
-                        tap_status.set(Some(lang.get_untracked().fmt(Fmt::TapMeasured(&label))));
+                        tap_status.set(Some(TapStatus::Measured(label)));
                         // Terapkan sekali setelah jeda 2 detik agar seluruh rangkaian ketukan jadi 1 langkah undo.
                         let apply_later = apply.clone();
                         let slot = tap_timer.with_value(|g| Rc::clone(&g.0));
@@ -500,8 +585,7 @@ mod ui {
                             apply_later(bpm);
                             let applied = format_bpm(bpm);
                             bpm_input.set(format_bpm(ui.bpm.get_untracked()));
-                            tap_status
-                                .set(Some(lang.get_untracked().fmt(Fmt::TapApplied(&applied))));
+                            tap_status.set(Some(TapStatus::Applied(applied)));
                         });
                         if let Ok(handle) = win
                             .set_timeout_with_callback_and_timeout_and_arguments_0(
@@ -513,7 +597,7 @@ mod ui {
                         }
                     }
                     None => {
-                        tap_status.set(Some(lang.get_untracked().t(Str::TapAgain).to_string()));
+                        tap_status.set(Some(TapStatus::TapAgain));
                     }
                 }
             }
@@ -599,10 +683,10 @@ mod ui {
                     sync_ui(&rt, ui);
                     (res.snapped, res.octave_moved)
                 };
-                transpose_msg.set(Some(lang.get_untracked().fmt(Fmt::TransposeResult {
+                transpose_msg.set(Some(TransposeStatus {
                     snapped,
                     octave_moved,
-                })));
+                }));
                 schedule_draw(&sh);
             }
         };
@@ -629,12 +713,11 @@ mod ui {
                     }
                     changed
                 };
-                let l = lang.get_untracked();
                 if changed {
-                    quant_msg.set(Some(l.t(Str::QuantizedOk).to_string()));
+                    quant_msg.set(Some(QuantStatus::Snapped));
                     schedule_draw(&sh);
                 } else {
-                    quant_msg.set(Some(l.t(Str::QuantizedAlready).to_string()));
+                    quant_msg.set(Some(QuantStatus::AlreadyOnGrid));
                 }
             }
         };
@@ -658,7 +741,7 @@ mod ui {
         let on_copy_tab = move |_| {
             blur_active();
             let text = export_text.get_untracked();
-            copy_text_or_fallback(lang, text, export_ta_ref, export_status);
+            copy_text_or_fallback(text, export_ta_ref, export_status);
         };
 
         let on_download_tab = {
@@ -668,10 +751,9 @@ mod ui {
                 let filename =
                     shared_sv.with_value(|sh| format!("{}.txt", sh.borrow().doc.song.id));
                 let text = export_text.get_untracked();
-                let l = lang.get_untracked();
                 match download_txt(&filename, &text) {
-                    Ok(()) => export_status.set(Some(l.fmt(Fmt::DownloadingFile(&filename)))),
-                    Err(()) => export_status.set(Some(l.t(Str::DownloadFailed).to_string())),
+                    Ok(()) => export_status.set(Some(ExportStatus::Downloading(filename))),
+                    Err(()) => export_status.set(Some(ExportStatus::DownloadFailed)),
                 }
             }
         };
@@ -681,10 +763,9 @@ mod ui {
             let sh = Rc::clone(&shared);
             move |append_at_playhead: bool| {
                 blur_active();
-                let l = lang.get_untracked();
                 let src = import_src.get_untracked();
                 if src.trim().is_empty() {
-                    import_msg.set(Some(l.t(Str::PasteTabFirst).to_string()));
+                    import_msg.set(Some(ImportStatus::PasteFirst));
                     return;
                 }
                 let (keys, playhead) = {
@@ -694,9 +775,9 @@ mod ui {
                 let mut parsed = parse_tab(&src, keys);
                 if parsed.notes.is_empty() {
                     if parsed.missing > 0 {
-                        import_msg.set(Some(l.fmt(Fmt::ImportNoMatch(parsed.missing))));
+                        import_msg.set(Some(ImportStatus::NoMatch(parsed.missing)));
                     } else {
-                        import_msg.set(Some(l.t(Str::TabNoValidNotes).to_string()));
+                        import_msg.set(Some(ImportStatus::NoValidNotes));
                     }
                     return;
                 }
@@ -716,16 +797,16 @@ mod ui {
                     sync_ui(&rt, ui);
                 }
                 schedule_draw(&sh);
-                let msg = if append_at_playhead {
-                    l.fmt(Fmt::ImportInserted {
+                let status = if append_at_playhead {
+                    ImportStatus::Inserted {
                         count,
                         playhead,
                         skipped,
-                    })
+                    }
                 } else {
-                    l.fmt(Fmt::ImportReplaced { count, skipped })
+                    ImportStatus::Replaced { count, skipped }
                 };
-                import_msg.set(Some(msg));
+                import_msg.set(Some(status));
             }
         };
 
@@ -770,9 +851,7 @@ mod ui {
                 if let Err(err) =
                     validate_audio_file(&file.name(), &file.type_(), safe_file_size(file.size()))
                 {
-                    banner.set(Some(EditorBanner::Err(
-                        lang.get_untracked().t(err.str_key()).to_string(),
-                    )));
+                    banner.set(Some(EditorBanner::AudioValidation(err)));
                     return;
                 }
                 let (song_id, rev) = {
@@ -786,22 +865,17 @@ mod ui {
                     match api::upload_audio(&song_id, kind, file, Some(rev)).await {
                         Ok(saved) => {
                             let needs_shift = on_audio_replaced(&sh_async, ui, kind, saved);
-                            let l = lang.get_untracked();
-                            let msg = if needs_shift {
-                                l.t(Str::NewBackingNeedsShift).to_string()
+                            if needs_shift {
+                                banner.set(Some(EditorBanner::NewBackingNeedsShift));
                             } else {
-                                l.fmt(Fmt::BackingUpdated(kind))
-                            };
-                            banner.set(Some(EditorBanner::Ok(msg)));
+                                banner.set(Some(EditorBanner::BackingUpdated(kind)));
+                            }
                         }
                         Err(e) if e.is_status(409) || e.is_code("conflict") => {
                             banner.set(Some(EditorBanner::Conflict));
                         }
                         Err(e) => {
-                            banner.set(Some(EditorBanner::Err(studio_error_message(
-                                lang.get_untracked(),
-                                &e,
-                            ))));
+                            banner.set(Some(EditorBanner::Api(e)));
                         }
                     }
                     audio_busy.set(false);
@@ -881,8 +955,8 @@ mod ui {
                             on:click=on_tap_tempo
                         >{move || lang.get().t(Str::TapTempo)}</button>
                     </div>
-                    {move || tap_status.get().map(|m| view! {
-                        <p class="st-tool-note">{m}</p>
+                    {move || tap_status.get().map(|st| view! {
+                        <p class="st-tool-note">{move || st.text(lang.get())}</p>
                     })}
                 </section>
 
@@ -948,8 +1022,13 @@ mod ui {
                             on:click=move |_| do_transpose(1)
                         >"+1"</button>
                     </div>
-                    {move || transpose_msg.get().map(|m| view! {
-                        <p class="st-tool-result" role="status">{m}</p>
+                    {move || transpose_msg.get().map(|st| view! {
+                        <p class="st-tool-result" role="status">
+                            {move || lang.get().fmt(Fmt::TransposeResult {
+                                snapped: st.snapped,
+                                octave_moved: st.octave_moved,
+                            })}
+                        </p>
                     })}
                     <p class="st-tool-note">{move || lang.get().t(Str::TransposeFfmpegNote)}</p>
                 </section>
@@ -979,8 +1058,14 @@ mod ui {
                             on:click=on_quantize
                         >{move || lang.get().t(Str::SnapToGrid)}</button>
                     </div>
-                    {move || quant_msg.get().map(|m| view! {
-                        <p class="st-tool-result" role="status">{m}</p>
+                    {move || quant_msg.get().map(|st| {
+                        let key = match st {
+                            QuantStatus::Snapped => Str::QuantizedOk,
+                            QuantStatus::AlreadyOnGrid => Str::QuantizedAlready,
+                        };
+                        view! {
+                            <p class="st-tool-result" role="status">{move || lang.get().t(key)}</p>
+                        }
                     })}
                 </section>
 
@@ -1024,8 +1109,8 @@ mod ui {
                                     on:click=on_download_tab
                                 >{move || lang.get().t(Str::DownloadTxt)}</button>
                             </div>
-                            {move || export_status.get().map(|m| view! {
-                                <p class="st-tool-result" role="status">{m}</p>
+                            {move || export_status.get().map(|st| view! {
+                                <p class="st-tool-result" role="status">{move || st.text(lang.get())}</p>
                             })}
                         </div>
                     })}
@@ -1055,8 +1140,8 @@ mod ui {
                                 on:click=move |_| run_import(true)
                             >{move || lang.get().t(Str::InsertAtPlayhead)}</button>
                         </div>
-                        {move || import_msg.get().map(|m| view! {
-                            <p class="st-tool-result" role="status">{m}</p>
+                        {move || import_msg.get().map(|st| view! {
+                            <p class="st-tool-result" role="status">{move || st.text(lang.get())}</p>
                         })}
                     </div>
                 </section>

@@ -5,7 +5,7 @@ use kalitune_core::song::{AudioKind, Song, SongSummary};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    errors::{ApiError, parse_error_body},
+    errors::ApiError,
     studio::{AudioValidationError, safe_file_size, validate_audio_file},
 };
 
@@ -45,12 +45,7 @@ async fn send_json<T: DeserializeOwned>(
         if !resp.ok() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            let (code, message) = parse_error_body(&body);
-            return Err(ApiError::Status {
-                status,
-                code,
-                message,
-            });
+            return Err(ApiError::from_status_body(status, &body));
         }
         resp.json::<T>()
             .await
@@ -77,12 +72,7 @@ async fn send_empty(
         if !resp.ok() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            let (code, message) = parse_error_body(&body);
-            return Err(ApiError::Status {
-                status,
-                code,
-                message,
-            });
+            return Err(ApiError::from_status_body(status, &body));
         }
         Ok(())
     }
@@ -161,11 +151,7 @@ pub async fn upload_audio(
                 AudioValidationError::Empty => (415, "empty_audio"),
                 AudioValidationError::UnsupportedFormat => (415, "content_type_audio"),
             };
-            return Err(ApiError::Status {
-                status,
-                code: Some(code.to_string()),
-                message: String::new(),
-            });
+            return Err(ApiError::from_code(status, code));
         }
     };
     let url = audio_url_with_rev(id, kind, rev);

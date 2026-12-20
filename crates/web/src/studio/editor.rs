@@ -24,7 +24,7 @@ use web_sys::{
 };
 
 use super::{
-    WindowListener, draw, format_bpm, is_pitch_shift_error,
+    AudioValidationError, WindowListener, draw, format_bpm, is_pitch_shift_error,
     keys::{EdKey, editor_key, ignores_editor_key_target},
     merge_saved_audio, merge_server_audio,
     playback::{
@@ -42,7 +42,7 @@ use crate::{
     api, avsync,
     errors::ApiError,
     fmt::bilah_label,
-    i18n::{Fmt, LangCtx, Str, use_lang},
+    i18n::{Fmt, Lang, LangCtx, LangPicker, Str, use_lang},
 };
 
 /// Skala zoom bawaan (piksel per ketukan).
@@ -67,13 +67,56 @@ const GRID_OPTIONS: &[(&str, &str)] = &[
     ("0.0625", "1/16"),
 ];
 
-/// Banner status di atas kanvas editor.
+/// Banner status terstruktur di atas kanvas editor (diformat reaktif sesuai bahasa aktif).
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum EditorBanner {
-    Ok(String),
-    Err(String),
+    Saved,
+    SavedPitchCleared,
+    ReloadedFromServer,
+    SentToPhone(String),
+    OctaveRejected { count: usize, up: bool },
+    NewBackingNeedsShift,
+    BackingUpdated(AudioKind),
+    BackingDeleted(AudioKind),
+    TitleRequired,
+    AudioValidation(AudioValidationError),
+    Api(ApiError),
     Conflict,
     PitchFailed(ApiError),
+}
+
+impl EditorBanner {
+    fn is_error(&self) -> bool {
+        matches!(
+            self,
+            EditorBanner::TitleRequired
+                | EditorBanner::AudioValidation(_)
+                | EditorBanner::Api(_)
+                | EditorBanner::Conflict
+                | EditorBanner::PitchFailed(_)
+        )
+    }
+
+    fn text(&self, lang: Lang) -> String {
+        match self {
+            EditorBanner::Saved => lang.t(Str::SongSaved).to_string(),
+            EditorBanner::SavedPitchCleared => lang.t(Str::SongSavedPitchCleared).to_string(),
+            EditorBanner::ReloadedFromServer => lang.t(Str::ReloadedFromServer).to_string(),
+            EditorBanner::SentToPhone(title) => lang.fmt(Fmt::SentToPhone(title)),
+            EditorBanner::OctaveRejected { count, up } => lang.fmt(Fmt::OctaveRejected {
+                count: *count,
+                up: *up,
+            }),
+            EditorBanner::NewBackingNeedsShift => lang.t(Str::NewBackingNeedsShift).to_string(),
+            EditorBanner::BackingUpdated(kind) => lang.fmt(Fmt::BackingUpdated(*kind)),
+            EditorBanner::BackingDeleted(kind) => lang.fmt(Fmt::BackingDeleted(*kind)),
+            EditorBanner::TitleRequired => lang.t(Str::ErrTitleRequired).to_string(),
+            EditorBanner::AudioValidation(err) => lang.t(err.str_key()).to_string(),
+            EditorBanner::Api(err) => studio_error_message(lang, err),
+            EditorBanner::Conflict => lang.t(Str::ErrConflict).to_string(),
+            EditorBanner::PitchFailed(err) => studio_error_message(lang, err),
+        }
+    }
 }
 
 /// Status seretan pointer yang sedang berlangsung di kanvas.
@@ -146,7 +189,6 @@ pub(super) struct EditorUi {
     pub debug_text: RwSignal<String>,
     pub doc_tick: RwSignal<u64>,
     pub undo_tick: RwSignal<u64>,
-    pub lang: LangCtx,
 }
 
 type WaveformKey = (AudioKind, String);
@@ -1029,9 +1071,7 @@ async fn save_song_now(
         )
     };
     if song_snapshot.title.trim().is_empty() {
-        banner.set(Some(EditorBanner::Err(
-            ui.lang.get_untracked().t(Str::ErrTitleRequired).to_string(),
-        )));
+        banner.set(Some(EditorBanner::TitleRequired));
         return false;
     }
     saving.set(true);
@@ -1075,14 +1115,11 @@ async fn save_song_now(
                 sync_ui(&rt, ui);
             }
             saving.set(false);
-            let l = ui.lang.get_untracked();
             if pitch_changed {
-                banner.set(Some(EditorBanner::Ok(
-                    l.t(Str::SongSavedPitchCleared).to_string(),
-                )));
+                banner.set(Some(EditorBanner::SavedPitchCleared));
                 start_waveform_load(&shared);
             } else {
-                banner.set(Some(EditorBanner::Ok(l.t(Str::SongSaved).to_string())));
+                banner.set(Some(EditorBanner::Saved));
             }
             schedule_draw(&shared);
             true
@@ -1099,10 +1136,7 @@ async fn save_song_now(
         }
         Err(e) => {
             saving.set(false);
-            banner.set(Some(EditorBanner::Err(studio_error_message(
-                ui.lang.get_untracked(),
-                &e,
-            ))));
+            banner.set(Some(EditorBanner::Api(e)));
             false
         }
     }
@@ -1207,7 +1241,6 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
         debug_text: RwSignal::new(String::new()),
         doc_tick: RwSignal::new(0),
         undo_tick: RwSignal::new(0),
-        lang,
     };
 
     let grid_val = RwSignal::new("0.25".to_string());
@@ -1492,12 +1525,10 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                         rej
                     };
                     if rejected > 0 {
-                        banner.set(Some(EditorBanner::Ok(lang.get_untracked().fmt(
-                            Fmt::OctaveRejected {
-                                count: rejected,
-                                up: dir > 0,
-                            },
-                        ))));
+                        banner.set(Some(EditorBanner::OctaveRejected {
+                            count: rejected,
+                            up: dir > 0,
+                        }));
                     }
                     schedule_draw(&sh_key);
                 }
@@ -2032,18 +2063,13 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
             match api::delete_audio(&id, kind, Some(rev)).await {
                 Ok(saved) => {
                     on_audio_deleted(&sh, ui, kind, saved);
-                    banner.set(Some(EditorBanner::Ok(
-                        lang.get_untracked().fmt(Fmt::BackingDeleted(kind)),
-                    )));
+                    banner.set(Some(EditorBanner::BackingDeleted(kind)));
                 }
                 Err(e) if e.is_status(409) || e.is_code("conflict") => {
                     banner.set(Some(EditorBanner::Conflict));
                 }
                 Err(e) => {
-                    banner.set(Some(EditorBanner::Err(studio_error_message(
-                        lang.get_untracked(),
-                        &e,
-                    ))));
+                    banner.set(Some(EditorBanner::Api(e)));
                 }
             }
             audio_busy.set(false);
@@ -2109,13 +2135,8 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                     (rt.doc.song.id.clone(), rt.doc.song.title.clone())
                 };
                 match api::play_on_phone(&id).await {
-                    Ok(()) => banner.set(Some(EditorBanner::Ok(
-                        lang.get_untracked().fmt(Fmt::SentToPhone(&title)),
-                    ))),
-                    Err(e) => banner.set(Some(EditorBanner::Err(studio_error_message(
-                        lang.get_untracked(),
-                        &e,
-                    )))),
+                    Ok(()) => banner.set(Some(EditorBanner::SentToPhone(title))),
+                    Err(e) => banner.set(Some(EditorBanner::Api(e))),
                 }
                 sending_phone.set(false);
             });
@@ -2151,17 +2172,12 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                             rt.sync_backing_for_choice();
                             sync_ui(&rt, ui);
                         }
-                        banner.set(Some(EditorBanner::Ok(
-                            lang.get_untracked().t(Str::ReloadedFromServer).to_string(),
-                        )));
+                        banner.set(Some(EditorBanner::ReloadedFromServer));
                         start_waveform_load(&sh);
                         schedule_draw(&sh);
                     }
                     Err(e) => {
-                        banner.set(Some(EditorBanner::Err(studio_error_message(
-                            lang.get_untracked(),
-                            &e,
-                        ))));
+                        banner.set(Some(EditorBanner::Api(e)));
                     }
                 }
                 reloading.set(false);
@@ -2330,6 +2346,8 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                             tools_open.update(|v| *v = !*v);
                         }
                     >{move || lang.get().t(Str::Tools)}</button>
+
+                    <LangPicker editor=true/>
                 </div>
             </header>
 
@@ -2348,32 +2366,6 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
             })}
 
             {move || banner.get().map(|b| match b {
-                EditorBanner::Ok(msg) => view! {
-                    <div class="st-ed-banners">
-                        <div class="st-banner st-banner-ok" role="status">
-                            <span>{msg}</span>
-                            <button
-                                type="button"
-                                class="st-banner-close"
-                                aria-label=move || lang.get().t(Str::DismissMessage)
-                                on:click=move |_| banner.set(None)
-                            >"×"</button>
-                        </div>
-                    </div>
-                }.into_any(),
-                EditorBanner::Err(msg) => view! {
-                    <div class="st-ed-banners">
-                        <div class="st-banner st-banner-err" role="alert">
-                            <span>{msg}</span>
-                            <button
-                                type="button"
-                                class="st-banner-close"
-                                aria-label=move || lang.get().t(Str::DismissMessage)
-                                on:click=move |_| banner.set(None)
-                            >"×"</button>
-                        </div>
-                    </div>
-                }.into_any(),
                 EditorBanner::Conflict => view! {
                     <div class="st-ed-banners">
                         <div class="st-banner st-banner-err" role="alert">
@@ -2422,6 +2414,25 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                         </div>
                     </div>
                 }.into_any(),
+                other => {
+                    let is_err = other.is_error();
+                    view! {
+                        <div class="st-ed-banners">
+                            <div
+                                class=if is_err { "st-banner st-banner-err" } else { "st-banner st-banner-ok" }
+                                role=if is_err { "alert" } else { "status" }
+                            >
+                                <span>{move || other.text(lang.get())}</span>
+                                <button
+                                    type="button"
+                                    class="st-banner-close"
+                                    aria-label=move || lang.get().t(Str::DismissMessage)
+                                    on:click=move |_| banner.set(None)
+                                >"×"</button>
+                            </div>
+                        </div>
+                    }.into_any()
+                }
             })}
 
             <div class="st-ed-body">

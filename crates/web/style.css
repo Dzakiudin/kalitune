@@ -20,6 +20,9 @@ a { color: inherit; text-decoration: none; }
 .lang-pick select { min-height: 36px; padding: 0 8px; border-radius: 10px;
   border: 2px solid var(--btn-border); background: var(--btn); color: var(--ink);
   font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
+.lang-pick-ed .lang-pick-label { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+.lang-pick-ed select { min-height: 34px; height: 34px; padding: 0 7px; border-radius: 9px; border-width: 1px; }
 @media (max-width: 480px) {
   .home-bar .lang-pick { flex-direction: column; align-items: flex-end; gap: 2px; }
   .home-bar .lang-pick-label { font-size: 11px; }

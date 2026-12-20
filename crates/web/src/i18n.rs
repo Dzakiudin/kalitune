@@ -1,6 +1,6 @@
 //! Internasionalisasi (Bahasa Inggris & Bahasa Indonesia) — murni dan diuji di host.
 
-use kalitune_core::{AudioKind, SongError};
+use kalitune_core::AudioKind;
 
 /// Kunci `localStorage` untuk pilihan bahasa pengguna (`"en"` atau `"id"`).
 pub const KEY_LANG: &str = "kalitune.lang";
@@ -59,7 +59,7 @@ impl Lang {
                 Str::Pause => "Pause",
                 Str::Restart => "Restart",
                 Str::ModeWait => "Mode: wait",
-                Str::ModeRun => "Mode: run",
+                Str::ModeRun => "Mode: continuous",
                 Str::Tempo => "Tempo",
                 Str::SoundOn => "Sound: on",
                 Str::SoundOff => "Sound: off",
@@ -82,7 +82,7 @@ impl Lang {
                 Str::SpeedUpEachLoop => "Speed up each loop",
                 Str::BackingLatency => "Backing latency",
                 Str::LatencyHint => "Increase if audio sounds late (Bluetooth speaker)",
-                Str::WaitPrompt => "Pluck yellow note, then tap screen / space",
+                Str::WaitPrompt => "Pluck the yellow note, then tap the screen or press Space",
                 Str::AudioLoadFailed => "Failed to load backing track",
                 Str::AudioBlockedTap => "Couldn't play backing track — tap Play again",
                 Str::AudioBlockedClick => "Couldn't play backing track — click Play again",
@@ -93,7 +93,7 @@ impl Lang {
                 Str::CalExpand => "Expand",
                 Str::CalMinimize => "Minimize",
                 Str::CalIntro => {
-                    "Place your phone behind the kalimba. Drag on screen to move the lanes. Drag the left/right yellow handles until each lane aligns behind its tine. White line = tine tips where you pluck."
+                    "Place your phone behind the kalimba. Drag on the screen to move the lanes. Drag the left/right yellow handles until each lane lines up behind its tine. White line = tine tips where you pluck."
                 }
                 Str::CalKeyCount => "Key count",
                 Str::CalTotalWidth => "Total width",
@@ -112,7 +112,7 @@ impl Lang {
                 Str::CalPerKey => "Per key",
                 Str::CalAdjustPerKey => "Adjust per key",
                 Str::CalZeroPerKey => "Zero per key",
-                Str::CalTapLane => "Tap a lane on screen",
+                Str::CalTapLane => "Tap a lane on the screen",
                 Str::CalAriaTineLeft => "Shift selected key left",
                 Str::CalAriaTineRight => "Shift selected key right",
                 Str::CalRealSize => "Real size (mm)",
@@ -123,10 +123,12 @@ impl Lang {
                 Str::CalStep2 => "2. Measure your kalimba with a ruler.",
                 Str::CalLeftToRight => "Left → right edge",
                 Str::CalSingleKeyWidth => "Single key width",
-                Str::CalRulerHint => "Left edge of leftmost key to right edge of rightmost key.",
+                Str::CalRulerHint => {
+                    "From the left edge of the leftmost key to the right edge of the rightmost key."
+                }
                 Str::CalApplySize => "Apply size",
                 Str::CalMmError => {
-                    "Enter total width and single key width > 0; total width must be greater than single key width."
+                    "Enter a total width and single-key width greater than 0; total width must be larger than the single-key width."
                 }
 
                 // Studio Home
@@ -138,7 +140,7 @@ impl Lang {
                 Str::ConnectPhoneAria => "Connect phone",
                 Str::LoadingPhoneAddress => "Loading phone address…",
                 Str::QrAlt => "QR code to open KaliTune on your phone",
-                Str::OpenOnPhoneTitle => "Open on phone (same Wi-Fi)",
+                Str::OpenOnPhoneTitle => "Open on your phone (same Wi-Fi)",
                 Str::ConnectHint => {
                     "Scan the QR code or type the address above in your phone's browser. Drag an audio file (.mp3, .m4a, .ogg, .wav) onto a song row to attach a backing track."
                 }
@@ -168,7 +170,7 @@ impl Lang {
                 Str::NumberTabOptional => "Number tab (optional)",
                 Str::TabPlaceholder => "Example: 1 1 5 5 6 6 5:2",
                 Str::EmptyTabNote => {
-                    "Empty tab: starts with one placeholder note, edit in the editor"
+                    "Empty tab: starts with one placeholder note; edit it in the editor"
                 }
                 Str::Creating => "Creating…",
                 Str::CreateSong => "Create song",
@@ -243,7 +245,7 @@ impl Lang {
                 Str::Quantize => "Quantize",
                 Str::QuantizeGridAria => "Quantize grid",
                 Str::SnapToGrid => "Snap to grid",
-                Str::QuantizedOk => "Notes snapped to grid.",
+                Str::QuantizedOk => "Notes snapped to the grid.",
                 Str::QuantizedAlready => "All notes are already on the grid.",
                 Str::NumberTab => "Number tab",
                 Str::ExportTab => "Export tab",
@@ -252,13 +254,13 @@ impl Lang {
                 Str::DownloadTxt => "Download .txt",
                 Str::TabCopied => "Tab copied.",
                 Str::CopyManual => "Copy manually (Ctrl+C)",
-                Str::DownloadFailed => "Failed to download tab file.",
+                Str::DownloadFailed => "Failed to download the tab file.",
                 Str::ImportTab => "Import tab",
                 Str::ImportTabAria => "Import number tab",
                 Str::ReplaceAllNotes => "Replace all notes",
                 Str::InsertAtPlayhead => "Insert at playhead",
                 Str::PasteTabFirst => "Paste a number tab first.",
-                Str::TabNoValidNotes => "Tab contains no valid notes.",
+                Str::TabNoValidNotes => "The tab contains no valid notes.",
                 Str::Sections => "Sections",
                 Str::AddAtPlayhead => "Add at playhead",
                 Str::NoSectionsYet => "No section markers yet.",
@@ -268,7 +270,7 @@ impl Lang {
                 Str::ReplaceFile => "Replace file",
                 Str::AttachFile => "Attach file",
                 Str::NewBackingNeedsShift => {
-                    "New backing isn't pitch-shifted yet; save to shift it."
+                    "The new backing track isn't pitch-shifted yet; save to shift it."
                 }
             },
             Lang::Id => match msg {
@@ -521,12 +523,12 @@ impl Lang {
         match self {
             Lang::En => match msg {
                 Fmt::Keys(k) => format!("{k} keys"),
-                Fmt::SongForKeys(k) => format!("This song is for {k} keys"),
+                Fmt::SongForKeys(k) => format!("This song is for a {k}-key kalimba"),
                 Fmt::MissingTineNotes(n, k) => {
                     if n == 1 {
-                        format!("1 note not on {k}-key kalimba (skipped)")
+                        format!("1 note is not on a {k}-key kalimba (skipped)")
                     } else {
-                        format!("{n} notes not on {k}-key kalimba (skipped)")
+                        format!("{n} notes are not on a {k}-key kalimba (skipped)")
                     }
                 }
                 Fmt::CalSelectedTine { index, digit, dx } => match digit {
@@ -541,14 +543,18 @@ impl Lang {
                 }
                 Fmt::SongDeleted(title) => format!("Deleted \"{title}\"."),
                 Fmt::SongUpdated(title) => format!("Updated \"{title}\"."),
-                Fmt::SentToPhone(title) => format!("Sent \"{title}\" to phone."),
+                Fmt::SentToPhone(title) => format!("Sent \"{title}\" to your phone."),
                 Fmt::AudioAttached { kind, title } => {
-                    format!("Attached {} audio to \"{title}\".", self.audio_kind(kind))
+                    format!("Attached audio ({}) to \"{title}\".", self.audio_kind(kind))
                 }
-                Fmt::BackingUpdated(kind) => format!("{} backing updated.", self.audio_kind(kind)),
-                Fmt::BackingDeleted(kind) => format!("{} backing deleted.", self.audio_kind(kind)),
+                Fmt::BackingUpdated(kind) => {
+                    format!("Updated backing track ({}).", self.audio_kind(kind))
+                }
+                Fmt::BackingDeleted(kind) => {
+                    format!("Deleted backing track ({}).", self.audio_kind(kind))
+                }
                 Fmt::DeleteBackingPrompt(kind) => format!(
-                    "Delete {} backing? The audio file will be removed from this song.",
+                    "Delete the backing track ({})? The audio file will be removed from this song.",
                     self.audio_kind(kind)
                 ),
                 Fmt::NoteCount(n) => {
@@ -568,17 +574,22 @@ impl Lang {
                         format!("{count} notes couldn't move {dir} an octave (out of key range).")
                     }
                 }
-                Fmt::TapMeasured(bpm) => format!("Measured: {bpm} BPM (applies after 2s pause)"),
+                Fmt::TapMeasured(bpm) => format!("Measured: {bpm} BPM (applies after a 2s pause)"),
                 Fmt::TapApplied(bpm) => format!("Applied: {bpm} BPM"),
                 Fmt::TransposeResult {
                     snapped,
                     octave_moved,
-                } => format!("{snapped} snapped to nearest key, {octave_moved} moved by octave"),
+                } => {
+                    let noun = if snapped == 1 { "note" } else { "notes" };
+                    format!(
+                        "{snapped} {noun} snapped to the nearest key, {octave_moved} moved by an octave"
+                    )
+                }
                 Fmt::ExportSkipped(n) => {
                     if n == 1 {
-                        "1 out-of-range note couldn't be exported to tab.".to_string()
+                        "1 out-of-range note couldn't be exported to the tab.".to_string()
                     } else {
-                        format!("{n} out-of-range notes couldn't be exported to tab.")
+                        format!("{n} out-of-range notes couldn't be exported to the tab.")
                     }
                 }
                 Fmt::DownloadingFile(name) => format!("Downloading {name}."),
@@ -994,114 +1005,249 @@ pub fn detect(stored: Option<&str>, browser: &[String]) -> Lang {
     Lang::En
 }
 
-/// Petakan kode galat stabil dari server (`{"code": "..."}`) ke pesan terlokalisasi.
-/// Mengembalikan `None` untuk kode yang tidak dikenal.
-pub fn server_code_message(lang: Lang, code: &str, raw: &str) -> Option<String> {
-    let s = match (lang, code) {
-        (Lang::En, "bad_id") => "Invalid song ID.".to_string(),
-        (Lang::Id, "bad_id") => "ID lagu tidak valid.".to_string(),
-        (Lang::En, "not_found") => lang.t(Str::ErrSongNotFound).to_string(),
-        (Lang::Id, "not_found") => lang.t(Str::ErrSongNotFound).to_string(),
-        (Lang::En, "conflict") => lang.t(Str::ErrConflict).to_string(),
-        (Lang::Id, "conflict") => lang.t(Str::ErrConflict).to_string(),
-        (Lang::En, "host_not_allowed") => "Host not allowed.".to_string(),
-        (Lang::Id, "host_not_allowed") => "Host tidak diizinkan.".to_string(),
-        (Lang::En, "content_type_json") => "Request must use application/json.".to_string(),
-        (Lang::Id, "content_type_json") => "Content-Type harus application/json.".to_string(),
-        (Lang::En, "content_type_audio") => lang.t(Str::ErrAudioFormat).to_string(),
-        (Lang::Id, "content_type_audio") => lang.t(Str::ErrAudioFormat).to_string(),
-        (Lang::En, "too_large") => lang.t(Str::ErrAudioTooLarge).to_string(),
-        (Lang::Id, "too_large") => lang.t(Str::ErrAudioTooLarge).to_string(),
-        (Lang::En, "empty_audio") => lang.t(Str::ErrAudioEmpty).to_string(),
-        (Lang::Id, "empty_audio") => lang.t(Str::ErrAudioEmpty).to_string(),
-        (Lang::En, "bad_rev") => "Invalid revision parameter.".to_string(),
-        (Lang::Id, "bad_rev") => "Parameter revisi tidak valid.".to_string(),
-        (Lang::En, "bad_semitones") => "Semitones must be between -12 and 12.".to_string(),
-        (Lang::Id, "bad_semitones") => "Semitones harus antara -12 dan 12.".to_string(),
-        (Lang::En, "empty_title") => lang.t(Str::ErrTitleRequired).to_string(),
-        (Lang::Id, "empty_title") => lang.t(Str::ErrTitleRequired).to_string(),
-        (Lang::En, "empty_tab") => "Tab contains no playable notes.".to_string(),
-        (Lang::Id, "empty_tab") => "Tab tidak berisi not yang bisa dimainkan.".to_string(),
-        (Lang::En, "bad_audio_ext") => "Unsupported audio file extension.".to_string(),
-        (Lang::Id, "bad_audio_ext") => "Ekstensi audio tidak didukung.".to_string(),
-        (Lang::En, "bad_audio_file") => "Invalid audio file name.".to_string(),
-        (Lang::Id, "bad_audio_file") => "Nama file audio tidak valid.".to_string(),
-        (Lang::En, "pitch_shift_failed") => {
-            let detail = raw
-                .strip_prefix("Audio pitch shift failed: ")
-                .unwrap_or(raw)
-                .trim();
-            if detail.is_empty() {
-                "Audio pitch shift failed.".to_string()
-            } else {
-                format!("Audio pitch shift failed: {detail}")
-            }
-        }
-        (Lang::Id, "pitch_shift_failed") => {
-            let detail = raw
-                .strip_prefix("Audio pitch shift failed: ")
-                .unwrap_or(raw)
-                .trim();
-            if detail.is_empty() {
-                "Nada audio tidak bisa digeser.".to_string()
-            } else if detail == "ffmpeg not found" {
-                "Nada audio tidak bisa digeser: ffmpeg tidak ditemukan".to_string()
-            } else if detail == "ffmpeg timed out" {
-                "Nada audio tidak bisa digeser: ffmpeg terlalu lama".to_string()
-            } else {
-                format!("Nada audio tidak bisa digeser: {detail}")
-            }
-        }
-        (Lang::En, "invalid") => {
-            if raw.trim().is_empty() {
-                "Invalid data.".to_string()
-            } else {
-                format!("Invalid data: {raw}")
-            }
-        }
-        (Lang::Id, "invalid") => {
-            if raw.trim().is_empty() {
-                "Data tidak valid.".to_string()
-            } else {
-                format!("Data tidak valid: {raw}")
-            }
-        }
-        (Lang::En, "io") => {
-            if raw.trim().is_empty() {
-                "Disk error.".to_string()
-            } else {
-                format!("Disk error: {raw}")
-            }
-        }
-        (Lang::Id, "io") => {
-            if raw.trim().is_empty() {
-                "Kesalahan disk.".to_string()
-            } else {
-                format!("Kesalahan disk: {raw}")
-            }
-        }
-        _ => return None,
-    };
-    Some(s)
+/// Kode galat terstruktur yang dikenal klien dari server (`{"code": "..."}`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ServerCode {
+    BadId,
+    NotFound,
+    Conflict,
+    HostNotAllowed,
+    ContentTypeJson,
+    ContentTypeAudio,
+    TooLarge,
+    EmptyAudio,
+    PitchShiftFailed,
+    BadRev,
+    BadSemitones,
+    EmptyTitle,
+    EmptyTab,
+    BadAudioExt,
+    BadAudioFile,
+    BadAudioKind,
+    UnsupportedFormat,
+    InvalidBpm,
+    InvalidKeys,
+    InvalidOffset,
+    InvalidNotes,
+    InvalidSections,
+    InvalidJson,
+    Invalid,
+    Io,
 }
 
-/// Format galat `SongError` dari `kalitune-core` sesuai bahasa aktif.
-#[allow(dead_code)]
-pub fn song_error_message(lang: Lang, err: &SongError) -> String {
-    match (lang, err) {
-        (Lang::En, SongError::Json(e)) => format!("Invalid JSON: {e}"),
-        (Lang::Id, SongError::Json(e)) => format!("JSON tidak valid: {e}"),
-        (Lang::En, SongError::UnsupportedFormat(v)) => {
-            format!("Unsupported song.json format {v}.")
+impl ServerCode {
+    pub fn from_str_code(code: &str) -> Option<ServerCode> {
+        match code {
+            "bad_id" => Some(ServerCode::BadId),
+            "not_found" => Some(ServerCode::NotFound),
+            "conflict" => Some(ServerCode::Conflict),
+            "host_not_allowed" => Some(ServerCode::HostNotAllowed),
+            "content_type_json" => Some(ServerCode::ContentTypeJson),
+            "content_type_audio" => Some(ServerCode::ContentTypeAudio),
+            "too_large" => Some(ServerCode::TooLarge),
+            "empty_audio" => Some(ServerCode::EmptyAudio),
+            "pitch_shift_failed" => Some(ServerCode::PitchShiftFailed),
+            "bad_rev" => Some(ServerCode::BadRev),
+            "bad_semitones" => Some(ServerCode::BadSemitones),
+            "empty_title" => Some(ServerCode::EmptyTitle),
+            "empty_tab" => Some(ServerCode::EmptyTab),
+            "bad_audio_ext" => Some(ServerCode::BadAudioExt),
+            "bad_audio_file" => Some(ServerCode::BadAudioFile),
+            "bad_audio_kind" => Some(ServerCode::BadAudioKind),
+            "unsupported_format" => Some(ServerCode::UnsupportedFormat),
+            "invalid_bpm" => Some(ServerCode::InvalidBpm),
+            "invalid_keys" => Some(ServerCode::InvalidKeys),
+            "invalid_offset" => Some(ServerCode::InvalidOffset),
+            "invalid_notes" => Some(ServerCode::InvalidNotes),
+            "invalid_sections" => Some(ServerCode::InvalidSections),
+            "invalid_json" => Some(ServerCode::InvalidJson),
+            "invalid" => Some(ServerCode::Invalid),
+            "io" => Some(ServerCode::Io),
+            _ => None,
         }
-        (Lang::Id, SongError::UnsupportedFormat(v)) => {
-            format!("Format song.json {v} tidak didukung.")
-        }
-        (Lang::En, SongError::BpmOutOfRange) => lang.t(Str::ErrBpmRange).to_string(),
-        (Lang::Id, SongError::BpmOutOfRange) => lang.t(Str::ErrBpmRange).to_string(),
-        (Lang::En, SongError::UnsupportedKeys) => lang.t(Str::ErrKeysInvalid).to_string(),
-        (Lang::Id, SongError::UnsupportedKeys) => lang.t(Str::ErrKeysInvalid).to_string(),
     }
+}
+
+/// Rincian terstruktur untuk galat `pitch_shift_failed` (`{"detail": "..."}`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PitchDetail {
+    NoFfmpeg,
+    Timeout,
+    BadSemitones,
+    CacheWrite,
+    Failed,
+}
+
+impl PitchDetail {
+    pub fn from_str_detail(detail: &str) -> Option<PitchDetail> {
+        match detail {
+            "no_ffmpeg" => Some(PitchDetail::NoFfmpeg),
+            "timeout" => Some(PitchDetail::Timeout),
+            "bad_semitones" => Some(PitchDetail::BadSemitones),
+            "cache_write" => Some(PitchDetail::CacheWrite),
+            "failed" => Some(PitchDetail::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// Data tambahan dari respons galat server (`detail`, `raw`, `format`).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ErrorExtra<'a> {
+    pub detail: Option<&'a str>,
+    pub raw: Option<&'a str>,
+    pub format: Option<u32>,
+    pub message: &'a str,
+}
+
+fn pitch_shift_message(lang: Lang, detail: Option<&str>, raw: Option<&str>) -> String {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty());
+    let parsed = detail.and_then(PitchDetail::from_str_detail);
+    match lang {
+        Lang::En => match parsed {
+            Some(PitchDetail::NoFfmpeg) => {
+                "Audio pitch shift failed: ffmpeg not found.".to_string()
+            }
+            Some(PitchDetail::Timeout) => "Audio pitch shift failed: ffmpeg timed out.".to_string(),
+            Some(PitchDetail::BadSemitones) => {
+                "Audio pitch shift failed: semitones must be between -12 and 12.".to_string()
+            }
+            Some(PitchDetail::CacheWrite) => match raw {
+                Some(r) => {
+                    format!("Audio pitch shift failed: couldn't save the shifted audio ({r}).")
+                }
+                None => "Audio pitch shift failed: couldn't save the shifted audio.".to_string(),
+            },
+            Some(PitchDetail::Failed) | None => match raw {
+                Some(r) => format!("Audio pitch shift failed: {r}"),
+                None => "Audio pitch shift failed.".to_string(),
+            },
+        },
+        Lang::Id => match parsed {
+            Some(PitchDetail::NoFfmpeg) => {
+                "Nada audio tidak bisa digeser: ffmpeg tidak ditemukan.".to_string()
+            }
+            Some(PitchDetail::Timeout) => {
+                "Nada audio tidak bisa digeser: ffmpeg terlalu lama.".to_string()
+            }
+            Some(PitchDetail::BadSemitones) => {
+                "Nada audio tidak bisa digeser: semitones harus antara -12 dan 12.".to_string()
+            }
+            Some(PitchDetail::CacheWrite) => match raw {
+                Some(r) => format!("Nada audio tidak bisa digeser: gagal menyimpan cache ({r})."),
+                None => "Nada audio tidak bisa digeser: gagal menyimpan cache.".to_string(),
+            },
+            Some(PitchDetail::Failed) | None => match raw {
+                Some(r) => format!("Nada audio tidak bisa digeser: {r}"),
+                None => "Nada audio tidak bisa digeser.".to_string(),
+            },
+        },
+    }
+}
+
+/// Format kode galat server yang dikenal secara lengkap (dijamin kompilator untuk kedua bahasa).
+pub fn server_error_text(lang: Lang, code: ServerCode, extra: ErrorExtra<'_>) -> String {
+    let msg = extra.message.trim();
+    match lang {
+        Lang::En => match code {
+            ServerCode::BadId => "Invalid song ID.".to_string(),
+            ServerCode::NotFound => lang.t(Str::ErrSongNotFound).to_string(),
+            ServerCode::Conflict => lang.t(Str::ErrConflict).to_string(),
+            ServerCode::HostNotAllowed => "Host not allowed.".to_string(),
+            ServerCode::ContentTypeJson => "Request must use application/json.".to_string(),
+            ServerCode::ContentTypeAudio => lang.t(Str::ErrAudioFormat).to_string(),
+            ServerCode::TooLarge => lang.t(Str::ErrAudioTooLarge).to_string(),
+            ServerCode::EmptyAudio => lang.t(Str::ErrAudioEmpty).to_string(),
+            ServerCode::PitchShiftFailed => pitch_shift_message(lang, extra.detail, extra.raw),
+            ServerCode::BadRev => "Invalid revision parameter.".to_string(),
+            ServerCode::BadSemitones => "Semitones must be between -12 and 12.".to_string(),
+            ServerCode::EmptyTitle => lang.t(Str::ErrTitleRequired).to_string(),
+            ServerCode::EmptyTab => "The tab contains no playable notes.".to_string(),
+            ServerCode::BadAudioExt => "Unsupported audio file extension.".to_string(),
+            ServerCode::BadAudioFile => "Invalid audio file name.".to_string(),
+            ServerCode::BadAudioKind => "Audio kind must be original or backing.".to_string(),
+            ServerCode::UnsupportedFormat => match extra.format {
+                Some(v) => format!("Unsupported song.json format {v}."),
+                None => "Unsupported song.json format.".to_string(),
+            },
+            ServerCode::InvalidBpm => lang.t(Str::ErrBpmRange).to_string(),
+            ServerCode::InvalidKeys => lang.t(Str::ErrKeysInvalid).to_string(),
+            ServerCode::InvalidOffset => "Audio offset must be a finite number.".to_string(),
+            ServerCode::InvalidNotes => {
+                "One or more notes have an invalid beat or duration.".to_string()
+            }
+            ServerCode::InvalidSections => {
+                "Section beats must be finite and at least 0.".to_string()
+            }
+            ServerCode::InvalidJson => "Invalid JSON data.".to_string(),
+            ServerCode::Invalid => {
+                if msg.is_empty() {
+                    "Invalid data.".to_string()
+                } else {
+                    format!("Invalid data: {msg}")
+                }
+            }
+            ServerCode::Io => {
+                if msg.is_empty() {
+                    "Disk error.".to_string()
+                } else {
+                    format!("Disk error: {msg}")
+                }
+            }
+        },
+        Lang::Id => match code {
+            ServerCode::BadId => "ID lagu tidak valid.".to_string(),
+            ServerCode::NotFound => lang.t(Str::ErrSongNotFound).to_string(),
+            ServerCode::Conflict => lang.t(Str::ErrConflict).to_string(),
+            ServerCode::HostNotAllowed => "Host tidak diizinkan.".to_string(),
+            ServerCode::ContentTypeJson => "Content-Type harus application/json.".to_string(),
+            ServerCode::ContentTypeAudio => lang.t(Str::ErrAudioFormat).to_string(),
+            ServerCode::TooLarge => lang.t(Str::ErrAudioTooLarge).to_string(),
+            ServerCode::EmptyAudio => lang.t(Str::ErrAudioEmpty).to_string(),
+            ServerCode::PitchShiftFailed => pitch_shift_message(lang, extra.detail, extra.raw),
+            ServerCode::BadRev => "Parameter revisi tidak valid.".to_string(),
+            ServerCode::BadSemitones => "Semitones harus antara -12 dan 12.".to_string(),
+            ServerCode::EmptyTitle => lang.t(Str::ErrTitleRequired).to_string(),
+            ServerCode::EmptyTab => "Tab tidak berisi not yang bisa dimainkan.".to_string(),
+            ServerCode::BadAudioExt => "Ekstensi audio tidak didukung.".to_string(),
+            ServerCode::BadAudioFile => "Nama file audio tidak valid.".to_string(),
+            ServerCode::BadAudioKind => "Jenis audio harus original atau backing.".to_string(),
+            ServerCode::UnsupportedFormat => match extra.format {
+                Some(v) => format!("Format song.json {v} tidak didukung."),
+                None => "Format song.json tidak didukung.".to_string(),
+            },
+            ServerCode::InvalidBpm => lang.t(Str::ErrBpmRange).to_string(),
+            ServerCode::InvalidKeys => lang.t(Str::ErrKeysInvalid).to_string(),
+            ServerCode::InvalidOffset => "Offset audio harus berupa angka yang valid.".to_string(),
+            ServerCode::InvalidNotes => {
+                "Ada not dengan posisi ketukan atau durasi tidak valid.".to_string()
+            }
+            ServerCode::InvalidSections => {
+                "Posisi ketukan bagian harus valid dan >= 0.".to_string()
+            }
+            ServerCode::InvalidJson => "Data JSON tidak valid.".to_string(),
+            ServerCode::Invalid => {
+                if msg.is_empty() {
+                    "Data tidak valid.".to_string()
+                } else {
+                    format!("Data tidak valid: {msg}")
+                }
+            }
+            ServerCode::Io => {
+                if msg.is_empty() {
+                    "Kesalahan disk.".to_string()
+                } else {
+                    format!("Kesalahan disk: {msg}")
+                }
+            }
+        },
+    }
+}
+
+/// Petakan string kode galat server (`{"code": "..."}`) ke teks terlokalisasi; `None` jika tak dikenal.
+pub fn server_code_message(lang: Lang, code: &str, extra: ErrorExtra<'_>) -> Option<String> {
+    let parsed = ServerCode::from_str_code(code)?;
+    Some(server_error_text(lang, parsed, extra))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1181,7 +1327,10 @@ mod wasm {
 
     /// Pemilih bahasa `<select>` berlabel `"Language / Bahasa"`.
     #[component]
-    pub fn LangPicker(#[prop(optional)] compact: bool) -> impl IntoView {
+    pub fn LangPicker(
+        #[prop(optional)] compact: bool,
+        #[prop(optional)] editor: bool,
+    ) -> impl IntoView {
         let lang = use_lang();
         let on_change = move |ev: Event| {
             if let Some(next) = Lang::from_code(&event_target_value(&ev)) {
@@ -1191,13 +1340,15 @@ mod wasm {
                 let _ = el.blur();
             }
         };
-        let cls = if compact {
+        let cls = if editor {
+            "st-ed-grid lang-pick lang-pick-ed"
+        } else if compact {
             "tempo lang-pick"
         } else {
             "lang-pick"
         };
         view! {
-            <label class=cls>
+            <label class=cls title="Language / Bahasa">
                 <span class="lang-pick-label">"Language / Bahasa"</span>
                 <select
                     aria-label="Language / Bahasa"
@@ -1218,6 +1369,36 @@ pub use wasm::{LangCtx, LangPicker, use_lang};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cerminan `crates/server/src/api.rs::ALL_ERROR_CODES` (plus `empty_audio` klien).
+    /// Jaga agar tetap sinkron dengan daftar kode di server.
+    const ALL_SERVER_CODES: &[&str] = &[
+        "bad_id",
+        "not_found",
+        "conflict",
+        "host_not_allowed",
+        "content_type_json",
+        "content_type_audio",
+        "too_large",
+        "empty_audio",
+        "pitch_shift_failed",
+        "bad_rev",
+        "bad_semitones",
+        "empty_title",
+        "empty_tab",
+        "bad_audio_ext",
+        "bad_audio_file",
+        "bad_audio_kind",
+        "unsupported_format",
+        "invalid_bpm",
+        "invalid_keys",
+        "invalid_offset",
+        "invalid_notes",
+        "invalid_sections",
+        "invalid_json",
+        "invalid",
+        "io",
+    ];
 
     #[test]
     fn from_code_and_code_roundtrip() {
@@ -1260,6 +1441,30 @@ mod tests {
         assert_eq!(Lang::Id.fmt(Fmt::Keys(17)), "17 bilah");
 
         assert_eq!(
+            Lang::En.fmt(Fmt::SongForKeys(17)),
+            "This song is for a 17-key kalimba"
+        );
+        assert_eq!(
+            Lang::Id.fmt(Fmt::SongForKeys(17)),
+            "Lagu ini untuk 17 bilah"
+        );
+
+        assert_eq!(
+            Lang::En.fmt(Fmt::AudioAttached {
+                kind: AudioKind::Original,
+                title: "Twinkle",
+            }),
+            "Attached audio (Original) to \"Twinkle\"."
+        );
+        assert_eq!(
+            Lang::Id.fmt(Fmt::AudioAttached {
+                kind: AudioKind::Original,
+                title: "Twinkle",
+            }),
+            "Audio Asli berhasil dipasang ke \"Twinkle\"."
+        );
+
+        assert_eq!(
             Lang::En.fmt(Fmt::DeleteConfirm("Twinkle")),
             "Delete \"Twinkle\"? This cannot be undone."
         );
@@ -1270,11 +1475,11 @@ mod tests {
 
         assert_eq!(
             Lang::En.fmt(Fmt::MissingTineNotes(1, 10)),
-            "1 note not on 10-key kalimba (skipped)"
+            "1 note is not on a 10-key kalimba (skipped)"
         );
         assert_eq!(
             Lang::En.fmt(Fmt::MissingTineNotes(3, 10)),
-            "3 notes not on 10-key kalimba (skipped)"
+            "3 notes are not on a 10-key kalimba (skipped)"
         );
         assert_eq!(
             Lang::Id.fmt(Fmt::MissingTineNotes(3, 10)),
@@ -1283,10 +1488,17 @@ mod tests {
 
         assert_eq!(
             Lang::En.fmt(Fmt::TransposeResult {
+                snapped: 1,
+                octave_moved: 0,
+            }),
+            "1 note snapped to the nearest key, 0 moved by an octave"
+        );
+        assert_eq!(
+            Lang::En.fmt(Fmt::TransposeResult {
                 snapped: 2,
                 octave_moved: 1,
             }),
-            "2 snapped to nearest key, 1 moved by octave"
+            "2 notes snapped to the nearest key, 1 moved by an octave"
         );
         assert_eq!(
             Lang::Id.fmt(Fmt::TransposeResult {
@@ -1315,43 +1527,82 @@ mod tests {
     }
 
     #[test]
-    fn server_code_and_song_error_localization() {
+    fn every_server_code_maps_in_both_languages() {
+        let extra = ErrorExtra {
+            detail: Some("no_ffmpeg"),
+            raw: Some("stderr line"),
+            format: Some(2),
+            message: "server detail",
+        };
+        for &code in ALL_SERVER_CODES {
+            let parsed = ServerCode::from_str_code(code)
+                .unwrap_or_else(|| panic!("missing ServerCode variant for {code}"));
+            let en = server_error_text(Lang::En, parsed, extra);
+            let id = server_error_text(Lang::Id, parsed, extra);
+            assert!(!en.is_empty(), "empty EN for {code}");
+            assert!(!id.is_empty(), "empty ID for {code}");
+        }
         assert_eq!(
-            server_code_message(Lang::En, "conflict", ""),
-            Some("This song was changed elsewhere. Reload first.".to_string())
-        );
-        assert_eq!(
-            server_code_message(Lang::Id, "conflict", ""),
-            Some("Lagu sudah diubah di tempat lain. Muat ulang dulu.".to_string())
-        );
-        assert_eq!(
-            server_code_message(
-                Lang::Id,
-                "pitch_shift_failed",
-                "Audio pitch shift failed: ffmpeg not found"
-            ),
-            Some("Nada audio tidak bisa digeser: ffmpeg tidak ditemukan".to_string())
-        );
-        assert_eq!(
-            server_code_message(
-                Lang::En,
-                "pitch_shift_failed",
-                "Audio pitch shift failed: ffmpeg not found"
-            ),
-            Some("Audio pitch shift failed: ffmpeg not found".to_string())
-        );
-        assert_eq!(
-            server_code_message(Lang::En, "unknown_future_code", "x"),
+            server_code_message(Lang::En, "unknown_future_code", extra),
             None
         );
+    }
 
+    #[test]
+    fn pitch_shift_details_and_format_number_localize_without_text_matching() {
+        for (detail, raw, exp_en, exp_id) in [
+            (
+                "no_ffmpeg",
+                None,
+                "Audio pitch shift failed: ffmpeg not found.",
+                "Nada audio tidak bisa digeser: ffmpeg tidak ditemukan.",
+            ),
+            (
+                "timeout",
+                None,
+                "Audio pitch shift failed: ffmpeg timed out.",
+                "Nada audio tidak bisa digeser: ffmpeg terlalu lama.",
+            ),
+            (
+                "cache_write",
+                Some("permission denied"),
+                "Audio pitch shift failed: couldn't save the shifted audio (permission denied).",
+                "Nada audio tidak bisa digeser: gagal menyimpan cache (permission denied).",
+            ),
+            (
+                "failed",
+                Some("Invalid data found"),
+                "Audio pitch shift failed: Invalid data found",
+                "Nada audio tidak bisa digeser: Invalid data found",
+            ),
+        ] {
+            let extra = ErrorExtra {
+                detail: Some(detail),
+                raw,
+                format: None,
+                message: "arbitrary english message that must not be parsed",
+            };
+            assert_eq!(
+                server_code_message(Lang::En, "pitch_shift_failed", extra).as_deref(),
+                Some(exp_en)
+            );
+            assert_eq!(
+                server_code_message(Lang::Id, "pitch_shift_failed", extra).as_deref(),
+                Some(exp_id)
+            );
+        }
+
+        let fmt_extra = ErrorExtra {
+            format: Some(9),
+            ..ErrorExtra::default()
+        };
         assert_eq!(
-            song_error_message(Lang::En, &SongError::BpmOutOfRange),
-            "Tempo must be between 20 and 300 BPM."
+            server_code_message(Lang::En, "unsupported_format", fmt_extra).as_deref(),
+            Some("Unsupported song.json format 9.")
         );
         assert_eq!(
-            song_error_message(Lang::Id, &SongError::UnsupportedKeys),
-            "Jumlah bilah harus 10 atau 17."
+            server_code_message(Lang::Id, "unsupported_format", fmt_extra).as_deref(),
+            Some("Format song.json 9 tidak didukung.")
         );
     }
 }

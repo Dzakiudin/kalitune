@@ -132,9 +132,41 @@ async fn info(port: u16) -> Json<serde_json::Value> {
     Json(json!({ "urls": urls, "qr_svg": crate::net::qr_svg(&main) }))
 }
 
+/// Daftar lengkap semua nilai `"code"` yang dapat dikembalikan server.
+/// Harus tetap selaras dengan `crates/web/src/i18n.rs::ServerCode`.
+pub const ALL_ERROR_CODES: &[&str] = &[
+    "bad_id",
+    "not_found",
+    "conflict",
+    "host_not_allowed",
+    "content_type_json",
+    "content_type_audio",
+    "too_large",
+    "pitch_shift_failed",
+    "bad_rev",
+    "bad_semitones",
+    "empty_title",
+    "empty_tab",
+    "bad_audio_ext",
+    "bad_audio_file",
+    "bad_audio_kind",
+    "unsupported_format",
+    "invalid_bpm",
+    "invalid_keys",
+    "invalid_offset",
+    "invalid_notes",
+    "invalid_sections",
+    "invalid_json",
+    "invalid",
+    "io",
+];
+
 struct ApiError {
     status: StatusCode,
     code: &'static str,
+    detail: Option<&'static str>,
+    raw: Option<String>,
+    format: Option<u32>,
     message: String,
 }
 
@@ -143,8 +175,22 @@ impl ApiError {
         ApiError {
             status,
             code,
+            detail: None,
+            raw: None,
+            format: None,
             message: message.into(),
         }
+    }
+
+    fn with_detail(mut self, detail: &'static str, raw: Option<&str>) -> Self {
+        self.detail = Some(detail);
+        self.raw = raw.map(str::to_owned);
+        self
+    }
+
+    fn with_format(mut self, format: u32) -> Self {
+        self.format = Some(format);
+        self
     }
 }
 
@@ -159,21 +205,44 @@ impl From<LibError> for ApiError {
             | LibError::BadSemitones
             | LibError::BadAudioExt
             | LibError::BadAudioFile
+            | LibError::UnsupportedFormat(_)
+            | LibError::InvalidBpm
+            | LibError::InvalidKeys
+            | LibError::InvalidOffset
+            | LibError::InvalidNotes
+            | LibError::InvalidSections
+            | LibError::InvalidJson(_)
             | LibError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
             LibError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let code = e.code();
-        ApiError::new(status, code, e.to_string())
+        let fmt_ver = match e {
+            LibError::UnsupportedFormat(v) => Some(v),
+            _ => None,
+        };
+        let err = ApiError::new(status, code, e.to_string());
+        match fmt_ver {
+            Some(v) => err.with_format(v),
+            None => err,
+        }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(json!({ "error": self.message, "code": self.code })),
-        )
-            .into_response()
+        let mut obj = serde_json::Map::new();
+        obj.insert("error".into(), json!(self.message));
+        obj.insert("code".into(), json!(self.code));
+        if let Some(detail) = self.detail {
+            obj.insert("detail".into(), json!(detail));
+        }
+        if let Some(raw) = self.raw {
+            obj.insert("raw".into(), json!(raw));
+        }
+        if let Some(format) = self.format {
+            obj.insert("format".into(), json!(format));
+        }
+        (self.status, Json(serde_json::Value::Object(obj))).into_response()
     }
 }
 
@@ -204,7 +273,7 @@ fn parse_kind(kind: &str) -> ApiResult<AudioKind> {
         "backing" => Ok(AudioKind::Backing),
         _ => Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "invalid",
+            "bad_audio_kind",
             "Audio kind must be original or backing",
         )),
     }
@@ -214,7 +283,7 @@ fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> ApiResult<T> {
     serde_json::from_slice(bytes).map_err(|e| {
         ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid",
+            "invalid_json",
             format!("Invalid JSON: {e}"),
         )
     })
@@ -325,6 +394,7 @@ async fn put_song(
                 "pitch_shift_failed",
                 format!("Audio pitch shift failed: {e}"),
             )
+            .with_detail(e.detail(), e.raw_output())
         })?
     };
 
