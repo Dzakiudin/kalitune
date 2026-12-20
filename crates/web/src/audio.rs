@@ -134,9 +134,19 @@ impl Backing {
         }
     }
 
+    /// Metadata audio sudah terbaca (`HAVE_METADATA` atau lebih) sehingga `seek_sec` pasti berlaku.
+    pub fn has_metadata(&self) -> bool {
+        !self.failed.get() && self.el.ready_state() >= 1
+    }
+
     /// Cukup data untuk menjadi jam (atau sedang seek, saat `currentTime` sudah di tujuan).
     pub fn ready(&self) -> bool {
         !self.failed.get() && (self.el.ready_state() >= 3 || self.el.seeking())
+    }
+
+    /// URL sumber aktif pada elemen audio (untuk diagnostik `?debug=1`).
+    pub fn src(&self) -> String {
+        self.el.src()
     }
 
     pub fn play(&self) {

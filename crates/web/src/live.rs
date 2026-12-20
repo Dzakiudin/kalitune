@@ -5,7 +5,7 @@
 use kalitune_core::song::{AudioKind, AudioTrack};
 use serde::Deserialize;
 
-use crate::avsync;
+use crate::{avsync, controls::TrackPref};
 
 /// Pesan yang ditampilkan di daftar lagu saat lagu yang sedang dilatih dihapus di laptop.
 pub const MSG_DELETED_ON_LAPTOP: &str = "Lagu ini dihapus di laptop.";
@@ -84,18 +84,21 @@ pub fn retain_loop_for_len(
     if ok(a) && ok(b) { (a, b) } else { (None, None) }
 }
 
+/// Segmen path API untuk `AudioKind`.
+pub fn audio_kind_path(kind: AudioKind) -> &'static str {
+    match kind {
+        AudioKind::Original => "original",
+        AudioKind::Backing => "backing",
+    }
+}
+
 /// Pilih trek iringan memakai `avsync::pick_track`, mengembalikan nama path API dan `&AudioTrack`.
-pub fn picked_track(tracks: &[AudioTrack]) -> Option<(&'static str, &AudioTrack)> {
-    let kind_name = avsync::pick_track(tracks)?;
-    let kind = match kind_name {
-        "backing" => AudioKind::Backing,
-        "original" => AudioKind::Original,
-        _ => return None,
-    };
+pub fn picked_track(tracks: &[AudioTrack], pref: TrackPref) -> Option<(&'static str, &AudioTrack)> {
+    let kind = avsync::pick_track(tracks, pref)?;
     tracks
         .iter()
         .find(|t| t.kind == kind)
-        .map(|t| (kind_name, t))
+        .map(|t| (audio_kind_path(kind), t))
 }
 
 /// Benar jika trek iringan terpilih tidak berubah (jenis, file, dan semitones sama) sehingga
@@ -606,14 +609,22 @@ mod tests {
         let orig = track(AudioKind::Original, "original.mp3", 0);
         let back = track(AudioKind::Backing, "backing.wav", -3);
 
-        assert_eq!(picked_track(&[]), None);
+        assert_eq!(picked_track(&[], TrackPref::Backing), None);
         assert_eq!(
-            picked_track(std::slice::from_ref(&orig)),
+            picked_track(std::slice::from_ref(&orig), TrackPref::Backing),
             Some(("original", &orig))
         );
         assert_eq!(
-            picked_track(&[orig.clone(), back.clone()]),
+            picked_track(&[orig.clone(), back.clone()], TrackPref::Backing),
             Some(("backing", &back))
+        );
+        assert_eq!(
+            picked_track(&[orig.clone(), back.clone()], TrackPref::Original),
+            Some(("original", &orig))
+        );
+        assert_eq!(
+            picked_track(&[orig.clone(), back.clone()], TrackPref::Off),
+            None
         );
         assert_eq!(audio_cache_key(&orig), "original.mp3:0");
         assert_eq!(audio_cache_key(&back), "backing.wav:-3");

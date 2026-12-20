@@ -2,6 +2,8 @@
 
 use kalitune_core::song::{AudioKind, AudioTrack};
 
+use crate::controls::TrackPref;
+
 /// Waktu tujuan yang lebih dekat dari ini ke akhir durasi dianggap sudah melewati audio.
 const END_MARGIN_SEC: f64 = 0.05;
 
@@ -58,14 +60,31 @@ impl DriftStat {
     }
 }
 
-/// Jenis iringan yang dipakai: "backing" bila ada, selain itu "original" (path API).
-pub fn pick_track(tracks: &[AudioTrack]) -> Option<&'static str> {
-    if tracks.iter().any(|t| t.kind == AudioKind::Backing) {
-        Some("backing")
-    } else if tracks.iter().any(|t| t.kind == AudioKind::Original) {
-        Some("original")
-    } else {
-        None
+/// Pilih trek iringan sesuai preferensi pengguna:
+/// - `TrackPref::Off` -> `None`.
+/// - Pilihan tersedia -> pakai itu; tidak tersedia -> jatuh ke trek lain yang ada.
+pub fn pick_track(tracks: &[AudioTrack], pref: TrackPref) -> Option<AudioKind> {
+    let has = |kind: AudioKind| tracks.iter().any(|t| t.kind == kind);
+    match pref {
+        TrackPref::Off => None,
+        TrackPref::Original => {
+            if has(AudioKind::Original) {
+                Some(AudioKind::Original)
+            } else if has(AudioKind::Backing) {
+                Some(AudioKind::Backing)
+            } else {
+                None
+            }
+        }
+        TrackPref::Backing => {
+            if has(AudioKind::Backing) {
+                Some(AudioKind::Backing)
+            } else if has(AudioKind::Original) {
+                Some(AudioKind::Original)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -125,17 +144,47 @@ mod tests {
     }
 
     #[test]
-    fn track_preference_and_debug_flag() {
-        assert_eq!(pick_track(&[]), None);
-        assert_eq!(pick_track(&[track(AudioKind::Original)]), Some("original"));
-        assert_eq!(
-            pick_track(&[track(AudioKind::Original), track(AudioKind::Backing)]),
-            Some("backing")
-        );
+    fn debug_flag_parsing() {
         assert!(has_debug_flag("?debug=1"));
         assert!(has_debug_flag("?x=2&debug=1"));
         assert!(!has_debug_flag("?debug=10"));
         assert!(!has_debug_flag(""));
+    }
+
+    #[test]
+    fn pick_track_prefers_choice() {
+        let both = [track(AudioKind::Original), track(AudioKind::Backing)];
+        assert_eq!(
+            pick_track(&both, TrackPref::Original),
+            Some(AudioKind::Original)
+        );
+        assert_eq!(
+            pick_track(&both, TrackPref::Backing),
+            Some(AudioKind::Backing)
+        );
+    }
+
+    #[test]
+    fn pick_track_falls_back() {
+        let only_orig = [track(AudioKind::Original)];
+        let only_back = [track(AudioKind::Backing)];
+        assert_eq!(
+            pick_track(&only_orig, TrackPref::Backing),
+            Some(AudioKind::Original)
+        );
+        assert_eq!(
+            pick_track(&only_back, TrackPref::Original),
+            Some(AudioKind::Backing)
+        );
+        assert_eq!(pick_track(&[], TrackPref::Backing), None);
+        assert_eq!(pick_track(&[], TrackPref::Original), None);
+    }
+
+    #[test]
+    fn pick_track_off() {
+        let both = [track(AudioKind::Original), track(AudioKind::Backing)];
+        assert_eq!(pick_track(&both, TrackPref::Off), None);
+        assert_eq!(pick_track(&[], TrackPref::Off), None);
     }
 
     #[test]
