@@ -170,7 +170,11 @@ async fn audio_upload_and_range() {
     let song: Song = serde_json::from_slice(&body).unwrap();
     assert_eq!(song.audio.len(), 1);
     assert_eq!(song.audio[0].kind, AudioKind::Backing);
-    assert_eq!(song.audio[0].file, "backing.mp3");
+    assert!(
+        song.audio[0].file.starts_with("backing.") && song.audio[0].file.ends_with(".mp3"),
+        "unexpected file: {}",
+        song.audio[0].file
+    );
 
     let req = Request::get("/api/songs/twinkle/audio/backing")
         .header(header::RANGE, "bytes=0-9")
@@ -192,7 +196,11 @@ async fn audio_upload_and_range() {
     assert_eq!(st, StatusCode::OK);
     let song: Song = serde_json::from_slice(&body).unwrap();
     assert_eq!(song.audio.len(), 1);
-    assert_eq!(song.audio[0].file, "backing.wav");
+    assert!(
+        song.audio[0].file.starts_with("backing.") && song.audio[0].file.ends_with(".wav"),
+        "unexpected file: {}",
+        song.audio[0].file
+    );
 }
 
 #[tokio::test]
@@ -200,13 +208,89 @@ async fn audio_replace_removes_old_file() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("library");
     let lib = Library::open(root.clone()).unwrap();
-    lib.save_audio("twinkle", AudioKind::Backing, "mp3", b"abc")
+    let first = lib
+        .save_audio("twinkle", AudioKind::Backing, "mp3", b"abc")
         .unwrap();
-    lib.save_audio("twinkle", AudioKind::Backing, "wav", b"def")
+    let first_file = first.audio[0].file.clone();
+    assert!(root.join("twinkle").join(&first_file).is_file());
+    let second = lib
+        .save_audio("twinkle", AudioKind::Backing, "wav", b"def")
         .unwrap();
-    assert!(!root.join("twinkle/backing.mp3").exists());
-    assert!(root.join("twinkle/backing.wav").exists());
+    let second_file = second.audio[0].file.clone();
+    assert!(!root.join("twinkle").join(&first_file).exists());
+    assert!(root.join("twinkle").join(&second_file).is_file());
     assert!(lib.get("twinkle").unwrap().audio.len() == 1);
+}
+
+#[tokio::test]
+async fn reupload_same_ext_changes_file_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    let lib = Arc::new(Library::open(root.clone()).unwrap());
+    let app = kalitune_server::app(lib);
+
+    let first_bytes = b"RIFF-first-wav-payload".to_vec();
+    let req1 = Request::post("/api/songs/twinkle/audio/backing")
+        .header(header::CONTENT_TYPE, "audio/wav")
+        .body(Body::from(first_bytes.clone()))
+        .unwrap();
+    let (st, body) = send(&app, req1).await;
+    assert_eq!(st, StatusCode::OK);
+    let song1: Song = serde_json::from_slice(&body).unwrap();
+    let file1 = song1.audio[0].file.clone();
+    assert!(root.join("twinkle").join(&file1).is_file());
+
+    // Simulasikan keberadaan cache bergeser yang harus ikut bersih saat unggah ulang.
+    let cache = root.join("twinkle/backing.shift+2.wav");
+    std::fs::write(&cache, b"stale-shift-cache").unwrap();
+
+    let second_bytes = b"RIFF-second-wav-payload-different".to_vec();
+    let req2 = Request::post("/api/songs/twinkle/audio/backing")
+        .header(header::CONTENT_TYPE, "audio/wav")
+        .body(Body::from(second_bytes.clone()))
+        .unwrap();
+    let (st, body) = send(&app, req2).await;
+    assert_eq!(st, StatusCode::OK);
+    let song2: Song = serde_json::from_slice(&body).unwrap();
+    let file2 = song2.audio[0].file.clone();
+
+    assert_ne!(
+        file1, file2,
+        "unggah ulang harus menghasilkan nama file baru"
+    );
+    assert!(!root.join("twinkle").join(&file1).exists());
+    assert!(root.join("twinkle").join(&file2).is_file());
+    assert!(
+        !cache.exists(),
+        "cache bergeser harus dihapus saat unggah ulang"
+    );
+
+    let (st, served) = send(&app, get("/api/songs/twinkle/audio/backing")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(served, second_bytes);
+}
+
+#[tokio::test]
+async fn legacy_file_name_still_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    let lib = Arc::new(Library::open(root.clone()).unwrap());
+
+    // Simulasikan lagu Tahap 1 dengan nama file lama `backing.wav` (tanpa short-id).
+    let legacy_bytes = b"RIFF-legacy-tahap1-wav".to_vec();
+    std::fs::write(root.join("twinkle/backing.wav"), &legacy_bytes).unwrap();
+    let mut song = lib.get("twinkle").unwrap();
+    song.audio.push(kalitune_core::AudioTrack {
+        kind: AudioKind::Backing,
+        file: "backing.wav".into(),
+        semitones: 0,
+    });
+    std::fs::write(root.join("twinkle/song.json"), song.to_json()).unwrap();
+
+    let app = kalitune_server::app(lib);
+    let (st, served) = send(&app, get("/api/songs/twinkle/audio/backing")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(served, legacy_bytes);
 }
 
 #[tokio::test]
@@ -427,13 +511,15 @@ async fn delete_audio_removes_track_and_file() {
     let lib = Arc::new(Library::open(root.clone()).unwrap());
     let app = kalitune_server::app(lib);
 
-    let (st, _) = send(
+    let (st, body) = send(
         &app,
         upload("/api/songs/twinkle/audio/backing", "audio/mpeg", 100),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(root.join("twinkle/backing.mp3").is_file());
+    let uploaded: Song = serde_json::from_slice(&body).unwrap();
+    let uploaded_file = uploaded.audio[0].file.clone();
+    assert!(root.join("twinkle").join(&uploaded_file).is_file());
     // Simulasikan keberadaan file cache bergeser yang juga harus ikut terhapus.
     let cache = root.join("twinkle/backing.shift+3.wav");
     std::fs::write(&cache, b"cache").unwrap();
@@ -448,7 +534,7 @@ async fn delete_audio_removes_track_and_file() {
     assert_eq!(st, StatusCode::OK);
     let song: Song = serde_json::from_slice(&body).unwrap();
     assert!(song.audio.is_empty());
-    assert!(!root.join("twinkle/backing.mp3").exists());
+    assert!(!root.join("twinkle").join(&uploaded_file).exists());
     assert!(!cache.exists());
 
     // DELETE lagi -> 404
@@ -501,6 +587,7 @@ async fn put_ignores_invented_audio_tracks_and_filename_changes() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let mut song: Song = serde_json::from_slice(&body).unwrap();
+    let expected_file = song.audio[0].file.clone();
     song.audio[0].file = "hacked.mp3".into();
     song.audio.push(kalitune_core::AudioTrack {
         kind: AudioKind::Original,
@@ -521,7 +608,7 @@ async fn put_ignores_invented_audio_tracks_and_filename_changes() {
     let saved: Song = serde_json::from_slice(&body).unwrap();
     assert_eq!(saved.audio.len(), 1);
     assert_eq!(saved.audio[0].kind, AudioKind::Backing);
-    assert_eq!(saved.audio[0].file, "backing.wav");
+    assert_eq!(saved.audio[0].file, expected_file);
     assert_eq!(saved.audio[0].semitones, 0);
 }
 
@@ -681,8 +768,11 @@ async fn pitch_shift_with_ffmpeg() {
     assert_eq!(st, StatusCode::OK);
     let replaced: Song = serde_json::from_slice(&body).unwrap();
     assert_eq!(replaced.audio[0].semitones, 0);
+    assert_ne!(replaced.audio[0].file, saved4.audio[0].file);
     assert!(replaced.rev > saved4.rev);
     assert!(!cache_plus1.exists());
+    assert!(!root.join("twinkle").join(&saved4.audio[0].file).exists());
+    assert!(root.join("twinkle").join(&replaced.audio[0].file).is_file());
 
     let (st, back_bytes) = send(&app, get("/api/songs/twinkle/audio/backing")).await;
     assert_eq!(st, StatusCode::OK);

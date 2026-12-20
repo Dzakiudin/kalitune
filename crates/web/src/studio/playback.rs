@@ -203,7 +203,7 @@ mod rt {
     pub struct PlaybackRt {
         synth: Option<Synth>,
         backing: Option<Backing>,
-        backing_key: Option<(AudioKind, u64)>,
+        backing_key: Option<(AudioKind, String)>,
         playing: bool,
         last_time_ms: Option<f64>,
         last_trigger_beat: f64,
@@ -261,12 +261,12 @@ mod rt {
         }
 
         pub fn backing_kind(&self) -> Option<AudioKind> {
-            self.backing_key.map(|(k, _)| k)
+            self.backing_key.as_ref().map(|(k, _)| *k)
         }
 
         /// Muat atau ganti elemen `<audio>` iringan; `None` melepas iringan.
-        pub fn sync_backing(&mut self, target: Option<(AudioKind, u64, String)>) {
-            let next_key = target.as_ref().map(|(k, v, _)| (*k, *v));
+        pub fn sync_backing(&mut self, target: Option<(AudioKind, String, String)>) {
+            let next_key = target.as_ref().map(|(k, v, _)| (*k, v.clone()));
             if next_key == self.backing_key {
                 return;
             }

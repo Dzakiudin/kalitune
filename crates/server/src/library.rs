@@ -1,10 +1,14 @@
 //! Perpustakaan lagu di disk: satu folder per lagu berisi `song.json` dan audio.
 
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use kalitune_core::presets::presets;
 use kalitune_core::tab::parse_tab;
@@ -12,6 +16,7 @@ use kalitune_core::{AudioKind, AudioTrack, Song, SongSummary};
 
 const SONG_FILE: &str = "song.json";
 const AUDIO_EXTS: [&str; 4] = ["mp3", "m4a", "wav", "ogg"];
+static AUDIO_UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LibError {
@@ -102,11 +107,47 @@ fn kind_name(kind: AudioKind) -> &'static str {
     }
 }
 
-/// Nama file audio yang sah: `original|backing` + `.` + ekstensi yang didukung.
+/// Nama file audio yang sah: `<kind>.<ext>` (Tahap 1) atau `<kind>.<8-hex>.<ext>`.
 fn valid_audio_file(kind: AudioKind, file: &str) -> bool {
-    file.strip_prefix(kind_name(kind))
-        .and_then(|rest| rest.strip_prefix('.'))
-        .is_some_and(|ext| AUDIO_EXTS.contains(&ext))
+    let Some(rest) = file
+        .strip_prefix(kind_name(kind))
+        .and_then(|r| r.strip_prefix('.'))
+    else {
+        return false;
+    };
+    if AUDIO_EXTS.contains(&rest) {
+        return true;
+    }
+    let Some((id, ext)) = rest.split_once('.') else {
+        return false;
+    };
+    id.len() == 8
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && AUDIO_EXTS.contains(&ext)
+}
+
+/// Buat nama file audio unik per unggahan (`<kind>.<8-hex>.<ext>`) berdasarkan isi byte + waktu/urutan.
+fn audio_file_name(kind: AudioKind, ext: &str, bytes: &[u8], existing: &[String]) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for attempt in 0u64.. {
+        let seq = AUDIO_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut h = DefaultHasher::new();
+        bytes.hash(&mut h);
+        bytes.len().hash(&mut h);
+        nanos.hash(&mut h);
+        seq.hash(&mut h);
+        attempt.hash(&mut h);
+        let tag = (h.finish() as u32) ^ ((h.finish() >> 32) as u32);
+        let name = format!("{}.{tag:08x}.{ext}", kind_name(kind));
+        if !existing.iter().any(|e| e == &name) {
+            return name;
+        }
+    }
+    unreachable!()
 }
 
 fn validate(song: &Song) -> Result<(), LibError> {
@@ -450,16 +491,16 @@ impl Library {
         let dir = self.dir(id)?;
         let _guard = self.lock();
         let mut song = self.get(id)?;
-        let file = format!("{}.{ext}", kind_name(kind));
-        let tmp = dir.join(format!("{file}.tmp"));
-        fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, dir.join(&file))?;
         let old_files: Vec<String> = song
             .audio
             .iter()
-            .filter(|t| t.kind == kind && t.file != file)
+            .filter(|t| t.kind == kind)
             .map(|t| t.file.clone())
             .collect();
+        let file = audio_file_name(kind, ext, bytes, &old_files);
+        let tmp = dir.join(format!("{file}.tmp"));
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, dir.join(&file))?;
         song.audio.retain(|t| t.kind != kind);
         song.audio.push(AudioTrack {
             kind,
@@ -550,6 +591,30 @@ mod tests {
         assert!(valid_id("lagu-saya-2"));
         for bad in ["", "A", "a_b", "..", "a/b", "a\\b", &"a".repeat(65)] {
             assert!(!valid_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn audio_file_validation() {
+        assert!(valid_audio_file(AudioKind::Backing, "backing.wav"));
+        assert!(valid_audio_file(AudioKind::Original, "original.mp3"));
+        assert!(valid_audio_file(AudioKind::Backing, "backing.1a2b3c4d.wav"));
+        assert!(valid_audio_file(
+            AudioKind::Original,
+            "original.00ff99aa.ogg"
+        ));
+        for bad in [
+            "backing.shift+3.wav",
+            "backing.1a2b3c4d.txt",
+            "backing.1A2B3C4D.wav",
+            "backing.1234567.wav",
+            "backing.123456789.wav",
+            "backing..wav",
+            "backing.1a2b3c4d.extra.wav",
+            "original.1a2b3c4d.wav",
+            "../backing.wav",
+        ] {
+            assert!(!valid_audio_file(AudioKind::Backing, bad), "{bad}");
         }
     }
 }

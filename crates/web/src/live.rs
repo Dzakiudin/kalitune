@@ -133,16 +133,20 @@ mod wasm {
     const RECONNECT_CLOSED_DELAY_MS: i32 = 3000;
 
     /// Timer satu kali (RAII): dibatalkan otomatis saat dibuang atau dijadwalkan ulang.
+    /// Menahan closure sebelumnya di `retired` agar penjadwalan ulang dari dalam callback
+    /// tidak pernah menjatuhkan closure yang sedang berjalan.
     pub(crate) struct Timer {
         id: Option<i32>,
-        _cb: Option<Closure<dyn FnMut()>>,
+        cb: Option<Closure<dyn FnMut()>>,
+        retired: Option<Closure<dyn FnMut()>>,
     }
 
     impl Timer {
         pub(crate) fn new() -> Self {
             Timer {
                 id: None,
-                _cb: None,
+                cb: None,
+                retired: None,
             }
         }
 
@@ -150,7 +154,9 @@ mod wasm {
             if let (Some(id), Some(win)) = (self.id.take(), web_sys::window()) {
                 win.clear_timeout_with_handle(id);
             }
-            self._cb = None;
+            if let Some(old) = self.cb.take() {
+                self.retired = Some(old);
+            }
         }
 
         pub(crate) fn schedule(&mut self, delay_ms: i32, f: impl FnOnce() + 'static) {
@@ -169,14 +175,18 @@ mod wasm {
                 delay_ms,
             ) {
                 self.id = Some(id);
-                self._cb = Some(cb);
+                self.cb = Some(cb);
             }
         }
     }
 
     impl Drop for Timer {
         fn drop(&mut self) {
-            self.cancel();
+            if let (Some(id), Some(win)) = (self.id.take(), web_sys::window()) {
+                win.clear_timeout_with_handle(id);
+            }
+            self.cb = None;
+            self.retired = None;
         }
     }
 

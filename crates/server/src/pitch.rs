@@ -153,6 +153,14 @@ mod tests {
         assert!(!is_shifted_cache(AudioKind::Backing, "backing.mp3"));
         assert!(!is_shifted_cache(
             AudioKind::Backing,
+            "backing.1a2b3c4d.wav"
+        ));
+        assert!(!is_shifted_cache(
+            AudioKind::Original,
+            "original.deadbeef.mp3"
+        ));
+        assert!(!is_shifted_cache(
+            AudioKind::Backing,
             "original.shift+3.wav"
         ));
         assert!(is_shifted_cache(

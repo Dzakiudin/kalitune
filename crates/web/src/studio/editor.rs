@@ -142,15 +142,8 @@ pub(super) struct EditorUi {
     pub undo_tick: RwSignal<u64>,
 }
 
-type WaveformKey = (AudioKind, u64);
+type WaveformKey = (AudioKind, String);
 type WaveformData = (Vec<(f32, f32)>, f64);
-
-fn audio_kind_idx(kind: AudioKind) -> usize {
-    match kind {
-        AudioKind::Original => 0,
-        AudioKind::Backing => 1,
-    }
-}
 
 /// State runtime editor (tidak reaktif per-frame; kanvas digambar lewat rAF tergabung).
 pub(super) struct EditorRt {
@@ -161,7 +154,6 @@ pub(super) struct EditorRt {
     pub playhead: f64,
     pub playback: PlaybackRt,
     pub track_choice: TrackChoice,
-    audio_ver: [u64; 2],
     saved_audio_semitones: Vec<(AudioKind, i8)>,
     waveform: Option<WaveformData>,
     waveform_key: Option<WaveformKey>,
@@ -189,7 +181,6 @@ impl EditorRt {
         let lane_pitches = lanes(song.keys);
         let lane_count = lane_pitches.len();
         let track_choice = default_track_choice(&song.audio);
-        let audio_ver = [song.rev, song.rev];
         let saved_audio_semitones = song.audio.iter().map(|t| (t.kind, t.semitones)).collect();
         let mut rt = EditorRt {
             doc: Doc::new(song),
@@ -206,7 +197,6 @@ impl EditorRt {
             playhead: 0.0,
             playback: PlaybackRt::new(debug),
             track_choice,
-            audio_ver,
             saved_audio_semitones,
             waveform: None,
             waveform_key: None,
@@ -230,31 +220,31 @@ impl EditorRt {
         rt
     }
 
-    fn audio_ver_for(&self, kind: AudioKind) -> u64 {
-        self.audio_ver[audio_kind_idx(kind)]
+    /// Kunci cache trek di server (`file:saved_semitones`), bukan revisi lagu.
+    fn audio_cache_key_for(&self, kind: AudioKind) -> Option<String> {
+        let track = self.doc.song.audio.iter().find(|t| t.kind == kind)?;
+        let saved_semi = self
+            .saved_audio_semitones
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map_or(track.semitones, |(_, s)| *s);
+        Some(format!("{}:{saved_semi}", track.file))
     }
 
-    fn bump_audio_ver(&mut self, kind: AudioKind) {
-        let idx = audio_kind_idx(kind);
-        self.audio_ver[idx] = self.audio_ver[idx].wrapping_add(1);
-    }
-
-    fn bump_all_audio_ver(&mut self) {
-        self.audio_ver[0] = self.audio_ver[0].wrapping_add(1);
-        self.audio_ver[1] = self.audio_ver[1].wrapping_add(1);
-    }
-
-    fn audio_url_with_ver(&self, kind: AudioKind) -> String {
+    fn audio_url_for(&self, kind: AudioKind, key: &str) -> String {
         format!(
             "{}?v={}",
             api::audio_url(&self.doc.song.id, kind),
-            self.audio_ver_for(kind)
+            api::encode_id(key)
         )
     }
 
     fn sync_backing_for_choice(&mut self) {
-        let target = resolve_track(self.track_choice, &self.doc.song.audio)
-            .map(|k| (k, self.audio_ver_for(k), self.audio_url_with_ver(k)));
+        let target = resolve_track(self.track_choice, &self.doc.song.audio).and_then(|k| {
+            let key = self.audio_cache_key_for(k)?;
+            let url = self.audio_url_for(k, &key);
+            Some((k, key, url))
+        });
         self.playback.sync_backing(target);
     }
 
@@ -642,12 +632,12 @@ pub(super) fn blur_active() {
 pub(super) fn start_waveform_load(shared: &SharedRt) {
     let fetch_job = {
         let mut rt = shared.borrow_mut();
-        let next_key =
-            resolve_track(rt.track_choice, &rt.doc.song.audio).map(|k| (k, rt.audio_ver_for(k)));
+        let next_key = resolve_track(rt.track_choice, &rt.doc.song.audio)
+            .and_then(|k| rt.audio_cache_key_for(k).map(|v| (k, v)));
         if next_key == rt.waveform_key {
             return;
         }
-        rt.waveform_key = next_key;
+        rt.waveform_key = next_key.clone();
         rt.waveform_gen = rt.waveform_gen.wrapping_add(1);
         match next_key {
             None => {
@@ -660,7 +650,7 @@ pub(super) fn start_waveform_load(shared: &SharedRt) {
                     None
                 } else {
                     rt.waveform = None;
-                    let url = rt.audio_url_with_ver(key.0);
+                    let url = rt.audio_url_for(key.0, &key.1);
                     Some((key, url, rt.waveform_gen, Rc::clone(&rt.alive)))
                 }
             }
@@ -868,9 +858,8 @@ pub(super) fn on_audio_replaced(
         rt.doc.set_server_files(saved.rev, &saved.audio);
         rt.doc.song.audio = merged.tracks;
         rt.saved_audio_semitones = saved.audio.iter().map(|t| (t.kind, t.semitones)).collect();
-        rt.bump_audio_ver(kind);
         rt.waveform_cache.retain(|(k, _)| k.0 != kind);
-        if rt.waveform_key.is_some_and(|(k, _)| k == kind) {
+        if rt.waveform_key.as_ref().is_some_and(|(k, _)| *k == kind) {
             rt.waveform_key = None;
         }
         if !had_any_audio && rt.track_choice == TrackChoice::Off {
@@ -900,9 +889,8 @@ fn on_audio_deleted(shared: &SharedRt, ui: EditorUi, kind: AudioKind, saved: Son
         rt.doc.set_server_files(saved.rev, &saved.audio);
         rt.doc.song.audio = merged.tracks;
         rt.saved_audio_semitones = saved.audio.iter().map(|t| (t.kind, t.semitones)).collect();
-        rt.bump_audio_ver(kind);
         rt.waveform_cache.retain(|(k, _)| k.0 != kind);
-        if rt.waveform_key.is_some_and(|(k, _)| k == kind) {
+        if rt.waveform_key.as_ref().is_some_and(|(k, _)| *k == kind) {
             rt.waveform_key = None;
         }
         if rt.track_choice.kind() == Some(kind) {
@@ -1043,7 +1031,6 @@ async fn save_song_now(
                     if rt.playback.is_playing() {
                         rt.playback.stop();
                     }
-                    rt.bump_all_audio_ver();
                     rt.waveform_cache.clear();
                     rt.waveform_key = None;
                     if rt.edit_gen == sent_gen {
@@ -2073,7 +2060,6 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                             rt.track_choice = default_track_choice(&fresh.audio);
                             rt.saved_audio_semitones =
                                 fresh.audio.iter().map(|t| (t.kind, t.semitones)).collect();
-                            rt.bump_all_audio_ver();
                             rt.waveform_cache.clear();
                             rt.waveform_key = None;
                             rt.doc = Doc::new(fresh);
