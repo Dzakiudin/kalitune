@@ -22,7 +22,10 @@ pub mod editor;
 
 use kalitune_core::{AudioKind, AudioTrack};
 
-use crate::errors::ApiError;
+use crate::{
+    errors::ApiError,
+    i18n::{Fmt, Lang, Str, server_code_message},
+};
 
 /// Lebar layar minimum Studio (desktop/laptop).
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -32,13 +35,47 @@ pub const STUDIO_MIN_WIDTH: f64 = 1024.0;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub const MAX_AUDIO_BYTES: u64 = 50 * 1024 * 1024;
 
-/// Pesan galat saat ukuran file melebihi batas.
+/// Galat validasi form "Lagu baru".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub const ERR_AUDIO_TOO_LARGE: &str = "File terlalu besar (maks 50 MB)";
+pub enum NewSongError {
+    EmptyTitle,
+    BpmNotNumber,
+    BpmOutOfRange,
+    InvalidKeys,
+}
 
-/// Pesan saat form "Lagu baru" dibuat tanpa tab.
+impl NewSongError {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn str_key(self) -> Str {
+        match self {
+            NewSongError::EmptyTitle => Str::ErrTitleRequired,
+            NewSongError::BpmNotNumber => Str::ErrBpmNotNumber,
+            NewSongError::BpmOutOfRange => Str::ErrBpmRange,
+            NewSongError::InvalidKeys => Str::ErrKeysInvalid,
+        }
+    }
+}
+
+/// Galat validasi file audio di sisi klien.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub const MSG_EMPTY_TAB: &str = "Tab kosong: dibuat satu not awal, ganti di editor";
+pub enum AudioValidationError {
+    TooLarge,
+    Empty,
+    UnsupportedFormat,
+}
+
+impl AudioValidationError {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn str_key(self) -> Str {
+        match self {
+            AudioValidationError::TooLarge => Str::ErrAudioTooLarge,
+            AudioValidationError::Empty => Str::ErrAudioEmpty,
+            AudioValidationError::UnsupportedFormat => Str::ErrAudioFormat,
+        }
+    }
+}
 
 /// Apakah lebar jendela cukup untuk menampilkan antarmuka Studio.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -64,20 +101,20 @@ pub fn prepare_new_song(
     bpm_str: &str,
     keys: u8,
     tab: &str,
-) -> Result<PreparedNewSong, &'static str> {
+) -> Result<PreparedNewSong, NewSongError> {
     let title = title.trim();
     if title.is_empty() {
-        return Err("Judul wajib diisi.");
+        return Err(NewSongError::EmptyTitle);
     }
     let bpm: f64 = bpm_str
         .trim()
         .parse()
-        .map_err(|_| "Tempo harus berupa angka antara 20 dan 300 BPM.")?;
+        .map_err(|_| NewSongError::BpmNotNumber)?;
     if !bpm.is_finite() || !(20.0..=300.0).contains(&bpm) {
-        return Err("Tempo harus antara 20 dan 300 BPM.");
+        return Err(NewSongError::BpmOutOfRange);
     }
     if keys != 10 && keys != 17 {
-        return Err("Jumlah bilah harus 10 atau 17.");
+        return Err(NewSongError::InvalidKeys);
     }
     let trimmed_tab = tab.trim();
     let (tab, used_default_tab) = if trimmed_tab.is_empty() {
@@ -139,15 +176,14 @@ pub fn validate_audio_file(
     filename: &str,
     reported_mime: &str,
     size_bytes: u64,
-) -> Result<&'static str, &'static str> {
+) -> Result<&'static str, AudioValidationError> {
     if size_bytes > MAX_AUDIO_BYTES {
-        return Err(ERR_AUDIO_TOO_LARGE);
+        return Err(AudioValidationError::TooLarge);
     }
     if size_bytes == 0 {
-        return Err("File audio kosong.");
+        return Err(AudioValidationError::Empty);
     }
-    audio_mime_for(filename, reported_mime)
-        .ok_or("Format audio tidak didukung. Gunakan .mp3, .m4a, .ogg, atau .wav.")
+    audio_mime_for(filename, reported_mime).ok_or(AudioValidationError::UnsupportedFormat)
 }
 
 /// Tebak jenis iringan (`Asli` atau `Tanpa vokal`) dari nama file.
@@ -192,19 +228,16 @@ pub fn guess_audio_kind(filename: &str) -> AudioKind {
     }
 }
 
-/// Label antarmuka berbahasa Indonesia untuk `AudioKind`.
+/// Label antarmuka terlokalisasi untuk `AudioKind`.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub fn audio_kind_label(kind: AudioKind) -> &'static str {
-    match kind {
-        AudioKind::Original => "Asli",
-        AudioKind::Backing => "Tanpa vokal",
-    }
+pub fn audio_kind_label(lang: Lang, kind: AudioKind) -> &'static str {
+    lang.audio_kind(kind)
 }
 
 /// Teks konfirmasi hapus lagu.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub fn delete_confirm_text(title: &str) -> String {
-    format!("Hapus lagu \"{title}\"? Ini tidak bisa dibatalkan.")
+pub fn delete_confirm_text(lang: Lang, title: &str) -> String {
+    lang.fmt(Fmt::DeleteConfirm(title))
 }
 
 /// Format tempo BPM (tanpa desimal bila bilangan bulat).
@@ -373,26 +406,43 @@ pub fn merge_saved_audio(
         .collect()
 }
 
-/// Apakah galat API menandakan pergeseran nada audio gagal di server (HTTP 422).
+/// Apakah galat API menandakan pergeseran nada audio gagal di server (HTTP 422 + code).
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub fn is_pitch_shift_error(err: &ApiError) -> bool {
     matches!(
         err,
-        ApiError::Status(422, msg) if msg.starts_with("Nada audio tidak bisa digeser")
+        ApiError::Status {
+            status: 422,
+            code: Some(c),
+            ..
+        } if c == "pitch_shift_failed"
     )
 }
 
-/// Pesan galat ramah pengguna di Studio; menampilkan pesan `{"error"}` dari server bila ada.
+/// Pesan galat ramah pengguna di Studio; memetakan kode server ke bahasa aktif.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub fn studio_error_message(e: &ApiError) -> String {
+pub fn studio_error_message(lang: Lang, e: &ApiError) -> String {
     match e {
-        ApiError::Network(_) => {
-            "Tidak bisa terhubung ke server KaliTune. Pastikan kalitune sedang berjalan."
-                .to_string()
+        ApiError::Network(_) => lang.t(Str::ErrStudioConnect).to_string(),
+        ApiError::Status {
+            status,
+            code,
+            message,
+        } => {
+            if let Some(c) = code.as_deref()
+                && let Some(loc) = server_code_message(lang, c, message)
+            {
+                return loc;
+            }
+            if *status == 404 {
+                return lang.t(Str::ErrSongNotFound).to_string();
+            }
+            if message.is_empty() {
+                lang.fmt(Fmt::ServerErrorHttp(*status))
+            } else {
+                lang.fmt(Fmt::ServerErrorWithMsg(message))
+            }
         }
-        ApiError::Status(_, m) if !m.is_empty() => m.clone(),
-        ApiError::Status(404, _) => "Lagu tidak ditemukan.".to_string(),
-        ApiError::Status(code, _) => format!("Server mengirim galat (HTTP {code})."),
     }
 }
 
@@ -405,11 +455,16 @@ mod ui {
     use web_sys::{DragEvent, Event, EventTarget, File, HtmlInputElement, Node, SubmitEvent};
 
     use super::{
-        MSG_EMPTY_TAB, audio_kind_label, delete_confirm_text, editor::StudioEditorBody, format_bpm,
-        format_file_size, guess_audio_kind, is_desktop_width, prepare_new_song, safe_file_size,
-        studio_error_message, svg_data_uri, validate_audio_file,
+        AudioValidationError, NewSongError, delete_confirm_text, editor::StudioEditorBody,
+        format_bpm, format_file_size, guess_audio_kind, is_desktop_width, prepare_new_song,
+        safe_file_size, studio_error_message, svg_data_uri, validate_audio_file,
     };
-    use crate::{api, fmt::bilah_label};
+    use crate::{
+        api,
+        errors::ApiError,
+        fmt::bilah_label,
+        i18n::{Fmt, Lang, LangPicker, Str, use_lang},
+    };
 
     pub(super) struct WindowListener {
         target: EventTarget,
@@ -490,21 +545,67 @@ mod ui {
 
     #[component]
     fn NarrowScreenNotice() -> impl IntoView {
+        let lang = use_lang();
         view! {
             <header class="bar st-bar">
                 <h1>"KaliTune Studio"</h1>
             </header>
             <main class="wrap state">
-                <p>"Studio hanya tersedia di layar laptop (lebar minimal 1024 px)."</p>
-                <A href="/" attr:class="btn">"Buka Latihan (HP)"</A>
+                <p>{move || lang.get().t(Str::StudioNarrowNotice)}</p>
+                <A href="/" attr:class="btn">{move || lang.get().t(Str::OpenPracticePhone)}</A>
             </main>
         }
     }
 
     #[derive(Clone)]
-    struct Banner {
-        is_error: bool,
-        text: String,
+    enum HomeBanner {
+        SongDeleted(String),
+        SongUpdated(String),
+        SentToPhone(String),
+        AudioAttached { kind: AudioKind, title: String },
+        AudioValidation(AudioValidationError),
+        NoAudioDropped,
+        Api(ApiError),
+    }
+
+    impl HomeBanner {
+        fn is_error(&self) -> bool {
+            matches!(
+                self,
+                HomeBanner::AudioValidation(_) | HomeBanner::NoAudioDropped | HomeBanner::Api(_)
+            )
+        }
+
+        fn text(&self, lang: Lang) -> String {
+            match self {
+                HomeBanner::SongDeleted(title) => lang.fmt(Fmt::SongDeleted(title)),
+                HomeBanner::SongUpdated(title) => lang.fmt(Fmt::SongUpdated(title)),
+                HomeBanner::SentToPhone(title) => lang.fmt(Fmt::SentToPhone(title)),
+                HomeBanner::AudioAttached { kind, title } => {
+                    lang.fmt(Fmt::AudioAttached { kind: *kind, title })
+                }
+                HomeBanner::AudioValidation(err) => lang.t(err.str_key()).to_string(),
+                HomeBanner::NoAudioDropped => lang.t(Str::NoAudioDropped).to_string(),
+                HomeBanner::Api(e) => studio_error_message(lang, e),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    enum FormErr {
+        NewSong(NewSongError),
+        TitleRequired,
+        Api(ApiError),
+    }
+
+    impl FormErr {
+        fn text(&self, lang: Lang) -> String {
+            match self {
+                FormErr::NewSong(e) => lang.t(e.str_key()).to_string(),
+                FormErr::TitleRequired => lang.t(Str::ErrTitleRequired).to_string(),
+                FormErr::Api(e) => studio_error_message(lang, e),
+            }
+        }
     }
 
     #[derive(Clone)]
@@ -538,6 +639,7 @@ mod ui {
 
     #[component]
     fn StudioHomeBody() -> impl IntoView {
+        let lang = use_lang();
         let navigate = use_navigate();
         let _drop_guard = StoredValue::new_local(prevent_window_file_drop());
         let songs_tick = RwSignal::new(0u32);
@@ -548,7 +650,7 @@ mod ui {
         let info = LocalResource::new(api::info);
 
         // Banner status global (berhasil / galat)
-        let banner = RwSignal::new(Option::<Banner>::None);
+        let banner = RwSignal::new(Option::<HomeBanner>::None);
 
         // Form "Lagu baru"
         let new_title = RwSignal::new(String::new());
@@ -556,12 +658,12 @@ mod ui {
         let new_keys = RwSignal::new(17u8);
         let new_tab = RwSignal::new(String::new());
         let creating = RwSignal::new(false);
-        let create_err = RwSignal::new(Option::<String>::None);
+        let create_err = RwSignal::new(Option::<FormErr>::None);
 
         // Dialog konfirmasi hapus
         let delete_target = RwSignal::new(Option::<DeleteTarget>::None);
         let deleting = RwSignal::new(false);
-        let delete_err = RwSignal::new(Option::<String>::None);
+        let delete_err = RwSignal::new(Option::<ApiError>::None);
 
         // Dialog ganti nama
         let rename_song = RwSignal::new(Option::<Song>::None);
@@ -569,13 +671,13 @@ mod ui {
         let rename_artist = RwSignal::new(String::new());
         let rename_loading = RwSignal::new(false);
         let rename_saving = RwSignal::new(false);
-        let rename_err = RwSignal::new(Option::<String>::None);
+        let rename_err = RwSignal::new(Option::<FormErr>::None);
 
         // Drag-and-drop & dialog tempel audio
         let drag_over = RwSignal::new(Option::<String>::None);
         let pending_upload = RwSignal::new_local(Option::<PendingUpload>::None);
         let uploading = RwSignal::new(false);
-        let upload_err = RwSignal::new(Option::<String>::None);
+        let upload_err = RwSignal::new(Option::<ApiError>::None);
 
         let queue_audio_file = move |song_id: String, song_title: String, file: File| {
             let name = file.name();
@@ -593,11 +695,8 @@ mod ui {
                         suggested,
                     }));
                 }
-                Err(msg) => {
-                    banner.set(Some(Banner {
-                        is_error: true,
-                        text: msg.to_string(),
-                    }));
+                Err(err) => {
+                    banner.set(Some(HomeBanner::AudioValidation(err)));
                 }
             }
         };
@@ -614,8 +713,8 @@ mod ui {
                 &new_tab.get_untracked(),
             ) {
                 Ok(p) => p,
-                Err(msg) => {
-                    create_err.set(Some(msg.to_string()));
+                Err(err) => {
+                    create_err.set(Some(FormErr::NewSong(err)));
                     return;
                 }
             };
@@ -635,7 +734,7 @@ mod ui {
                     }
                     Err(e) => {
                         creating.set(false);
-                        create_err.set(Some(studio_error_message(&e)));
+                        create_err.set(Some(FormErr::Api(e)));
                     }
                 }
             });
@@ -655,15 +754,12 @@ mod ui {
                     Ok(()) => {
                         deleting.set(false);
                         delete_target.set(None);
-                        banner.set(Some(Banner {
-                            is_error: false,
-                            text: format!("Lagu \"{}\" dihapus.", target.title),
-                        }));
+                        banner.set(Some(HomeBanner::SongDeleted(target.title)));
                         songs_tick.update(|n| *n += 1);
                     }
                     Err(e) => {
                         deleting.set(false);
-                        delete_err.set(Some(studio_error_message(&e)));
+                        delete_err.set(Some(e));
                     }
                 }
             });
@@ -686,10 +782,7 @@ mod ui {
                     }
                     Err(e) => {
                         rename_loading.set(false);
-                        banner.set(Some(Banner {
-                            is_error: true,
-                            text: studio_error_message(&e),
-                        }));
+                        banner.set(Some(HomeBanner::Api(e)));
                     }
                 }
             });
@@ -705,7 +798,7 @@ mod ui {
             };
             let trimmed_title = rename_title.get_untracked().trim().to_string();
             if trimmed_title.is_empty() {
-                rename_err.set(Some("Judul wajib diisi.".to_string()));
+                rename_err.set(Some(FormErr::TitleRequired));
                 return;
             }
             song.title = trimmed_title;
@@ -717,15 +810,12 @@ mod ui {
                     Ok(saved) => {
                         rename_saving.set(false);
                         rename_song.set(None);
-                        banner.set(Some(Banner {
-                            is_error: false,
-                            text: format!("Lagu \"{}\" diperbarui.", saved.title),
-                        }));
+                        banner.set(Some(HomeBanner::SongUpdated(saved.title)));
                         songs_tick.update(|n| *n += 1);
                     }
                     Err(e) => {
                         rename_saving.set(false);
-                        rename_err.set(Some(studio_error_message(&e)));
+                        rename_err.set(Some(FormErr::Api(e)));
                     }
                 }
             });
@@ -745,19 +835,15 @@ mod ui {
                     Ok(_) => {
                         uploading.set(false);
                         pending_upload.set(None);
-                        banner.set(Some(Banner {
-                            is_error: false,
-                            text: format!(
-                                "Audio {} berhasil dipasang ke \"{}\".",
-                                audio_kind_label(kind),
-                                pending.song_title
-                            ),
+                        banner.set(Some(HomeBanner::AudioAttached {
+                            kind,
+                            title: pending.song_title,
                         }));
                         songs_tick.update(|n| *n += 1);
                     }
                     Err(e) => {
                         uploading.set(false);
-                        upload_err.set(Some(studio_error_message(&e)));
+                        upload_err.set(Some(e));
                     }
                 }
             });
@@ -767,14 +853,15 @@ mod ui {
             <header class="bar st-bar">
                 <h1>"KaliTune Studio"</h1>
                 <div class="st-bar-right">
-                    <A href="/" attr:class="btn small">"Tampilan HP"</A>
+                    <LangPicker/>
+                    <A href="/" attr:class="btn small">{move || lang.get().t(Str::PhoneView)}</A>
                 </div>
             </header>
 
             <main class="st-wrap">
                 // Kartu alamat HP + QR
-                <section class="st-card st-connect" aria-label="Hubungkan HP">
-                    <Suspense fallback=|| view! { <div class="st-muted">"Memuat alamat HP…"</div> }>
+                <section class="st-card st-connect" aria-label=move || lang.get().t(Str::ConnectPhoneAria)>
+                    <Suspense fallback=move || view! { <div class="st-muted">{move || lang.get().t(Str::LoadingPhoneAddress)}</div> }>
                         {move || {
                             info.get().map(|res| match res {
                                 Ok(data) => {
@@ -790,25 +877,24 @@ mod ui {
                                             <img
                                                 class="st-qr"
                                                 src=qr_src
-                                                alt="Kode QR untuk membuka KaliTune di HP"
+                                                alt=move || lang.get().t(Str::QrAlt)
                                             />
                                             <div class="st-connect-info">
-                                                <div class="st-connect-title">"Buka di HP (Wi-Fi yang sama)"</div>
+                                                <div class="st-connect-title">{move || lang.get().t(Str::OpenOnPhoneTitle)}</div>
                                                 <div class="st-urls">
                                                     {urls.into_iter().map(|u| view! {
                                                         <code class="st-url">{u}</code>
                                                     }).collect_view()}
                                                 </div>
                                                 <p class="st-hint">
-                                                    "Pindai kode QR atau ketik alamat di atas pada browser HP. "
-                                                    "Seret file audio (.mp3, .m4a, .ogg, .wav) ke baris lagu untuk memasang iringan."
+                                                    {move || lang.get().t(Str::ConnectHint)}
                                                 </p>
                                             </div>
                                         </div>
                                     }.into_any()
                                 }
                                 Err(e) => view! {
-                                    <p class="st-error">{studio_error_message(&e)}</p>
+                                    <p class="st-error">{move || studio_error_message(lang.get(), &e)}</p>
                                 }.into_any(),
                             })
                         }}
@@ -816,34 +902,37 @@ mod ui {
                 </section>
 
                 // Banner status
-                {move || banner.get().map(|b| view! {
-                    <div
-                        class=if b.is_error { "st-banner st-banner-err" } else { "st-banner st-banner-ok" }
-                        role=if b.is_error { "alert" } else { "status" }
-                    >
-                        <span>{b.text}</span>
-                        <button
-                            type="button"
-                            class="st-banner-close"
-                            aria-label="Tutup pesan"
-                            on:click=move |_| banner.set(None)
-                        >"×"</button>
-                    </div>
+                {move || banner.get().map(|b| {
+                    let is_err = b.is_error();
+                    view! {
+                        <div
+                            class=if is_err { "st-banner st-banner-err" } else { "st-banner st-banner-ok" }
+                            role=if is_err { "alert" } else { "status" }
+                        >
+                            <span>{move || b.text(lang.get())}</span>
+                            <button
+                                type="button"
+                                class="st-banner-close"
+                                aria-label=move || lang.get().t(Str::DismissMessage)
+                                on:click=move |_| banner.set(None)
+                            >"×"</button>
+                        </div>
+                    }
                 })}
 
                 <div class="st-grid">
                     // Kolom kiri: Tabel lagu
                     <section class="st-card st-list-card">
                         <div class="st-card-head">
-                            <h2>"Daftar lagu"</h2>
-                            <span class="st-muted st-drop-tip">"Seret file audio ke baris lagu"</span>
+                            <h2>{move || lang.get().t(Str::SongListTitle)}</h2>
+                            <span class="st-muted st-drop-tip">{move || lang.get().t(Str::DropTip)}</span>
                         </div>
-                        <Suspense fallback=|| view! { <div class="state">"Memuat lagu…"</div> }>
+                        <Suspense fallback=move || view! { <div class="state">{move || lang.get().t(Str::LoadingSongs)}</div> }>
                             {move || {
                                 songs.get().map(|res| match res {
                                     Ok(list) if list.is_empty() => view! {
                                         <div class="state">
-                                            <p>"Belum ada lagu. Buat lagu pertama di formulir sebelah kanan."</p>
+                                            <p>{move || lang.get().t(Str::StudioEmptySongs)}</p>
                                         </div>
                                     }.into_any(),
                                     Ok(list) => view! {
@@ -851,12 +940,12 @@ mod ui {
                                             <table class="st-table">
                                                 <thead>
                                                     <tr>
-                                                        <th>"Judul"</th>
-                                                        <th>"Artis"</th>
-                                                        <th>"BPM"</th>
-                                                        <th>"Bilah"</th>
-                                                        <th>"Iringan"</th>
-                                                        <th class="st-col-acts">"Aksi"</th>
+                                                        <th>{move || lang.get().t(Str::ColTitle)}</th>
+                                                        <th>{move || lang.get().t(Str::ColArtist)}</th>
+                                                        <th>{move || lang.get().t(Str::ColBpm)}</th>
+                                                        <th>{move || lang.get().t(Str::ColKeys)}</th>
+                                                        <th>{move || lang.get().t(Str::ColBacking)}</th>
+                                                        <th class="st-col-acts">{move || lang.get().t(Str::ColActions)}</th>
                                                     </tr>
                                                 </thead>
                                                 <tbody>
@@ -874,6 +963,7 @@ mod ui {
                                                         let id_del = s.id.clone();
                                                         let title_del = s.title.clone();
                                                         let edit_href = format!("/studio/{}", s.id);
+                                                        let keys = s.keys;
                                                         let artist = if s.artist.trim().is_empty() {
                                                             "—".to_string()
                                                         } else {
@@ -922,10 +1012,7 @@ mod ui {
                                                                         ),
                                                                         None => {
                                                                             leptos::logging::error!("drop tanpa file audio");
-                                                                            banner.set(Some(Banner {
-                                                                                is_error: true,
-                                                                                text: "Tidak ada file audio yang dijatuhkan.".to_string(),
-                                                                            }));
+                                                                            banner.set(Some(HomeBanner::NoAudioDropped));
                                                                         }
                                                                     }
                                                                 }
@@ -933,19 +1020,21 @@ mod ui {
                                                                 <td class="st-cell-title">{s.title}</td>
                                                                 <td class="st-cell-artist">{artist}</td>
                                                                 <td class="st-num">{format_bpm(s.bpm)}</td>
-                                                                <td class="st-nowrap">{bilah_label(s.keys)}</td>
+                                                                <td class="st-nowrap">{move || bilah_label(lang.get(), keys)}</td>
                                                                 <td class="st-cell-audio">
                                                                     {if s.has_audio {
                                                                         view! {
-                                                                            <span class="st-audio-badge" title="Ada audio iringan">"♪ Ada"</span>
+                                                                            <span class="st-audio-badge" title=move || lang.get().t(Str::AudioBadgeTitle)>
+                                                                                {move || lang.get().t(Str::AudioBadgeYes)}
+                                                                            </span>
                                                                         }.into_any()
                                                                     } else {
                                                                         view! {
                                                                             <span class="st-muted">"—"</span>
                                                                         }.into_any()
                                                                     }}
-                                                                    <label class="st-attach-label" title="Pilih file audio untuk dipasang">
-                                                                        "+ Audio"
+                                                                    <label class="st-attach-label" title=move || lang.get().t(Str::AttachAudioTitle)>
+                                                                        {move || lang.get().t(Str::AttachAudioLabel)}
                                                                         <input
                                                                             type="file"
                                                                             class="st-file-input"
@@ -972,7 +1061,9 @@ mod ui {
                                                                     </label>
                                                                 </td>
                                                                 <td class="st-acts">
-                                                                    <A href=edit_href attr:class="btn small st-btn-primary">"Edit"</A>
+                                                                    <A href=edit_href attr:class="btn small st-btn-primary">
+                                                                        {move || lang.get().t(Str::Edit)}
+                                                                    </A>
                                                                     <button
                                                                         type="button"
                                                                         class="btn small"
@@ -981,23 +1072,17 @@ mod ui {
                                                                             let title = title_play.clone();
                                                                             spawn_local(async move {
                                                                                 match api::play_on_phone(&id).await {
-                                                                                    Ok(()) => banner.set(Some(Banner {
-                                                                                        is_error: false,
-                                                                                        text: format!("Mengirim \"{title}\" ke HP."),
-                                                                                    })),
-                                                                                    Err(e) => banner.set(Some(Banner {
-                                                                                        is_error: true,
-                                                                                        text: studio_error_message(&e),
-                                                                                    })),
+                                                                                    Ok(()) => banner.set(Some(HomeBanner::SentToPhone(title))),
+                                                                                    Err(e) => banner.set(Some(HomeBanner::Api(e))),
                                                                                 }
                                                                             });
                                                                         }
-                                                                    >"Coba di HP"</button>
+                                                                    >{move || lang.get().t(Str::TryOnPhone)}</button>
                                                                     <button
                                                                         type="button"
                                                                         class="btn small"
                                                                         on:click=move |_| on_start_rename(id_rename.clone())
-                                                                    >"Ganti nama"</button>
+                                                                    >{move || lang.get().t(Str::Rename)}</button>
                                                                     <button
                                                                         type="button"
                                                                         class="btn small st-btn-danger"
@@ -1008,7 +1093,7 @@ mod ui {
                                                                                 title: title_del.clone(),
                                                                             }));
                                                                         }
-                                                                    >"Hapus"</button>
+                                                                    >{move || lang.get().t(Str::Delete)}</button>
                                                                 </td>
                                                             </tr>
                                                         }
@@ -1019,12 +1104,12 @@ mod ui {
                                     }.into_any(),
                                     Err(e) => view! {
                                         <div class="state">
-                                            <p class="st-error">{studio_error_message(&e)}</p>
+                                            <p class="st-error">{move || studio_error_message(lang.get(), &e)}</p>
                                             <button
                                                 type="button"
                                                 class="btn small"
                                                 on:click=move |_| songs_tick.update(|n| *n += 1)
-                                            >"Coba lagi"</button>
+                                            >{move || lang.get().t(Str::TryAgain)}</button>
                                         </div>
                                     }.into_any(),
                                 })
@@ -1034,14 +1119,14 @@ mod ui {
 
                     // Kolom kanan: Form "Lagu baru"
                     <section class="st-card st-form-card">
-                        <h2>"Lagu baru"</h2>
+                        <h2>{move || lang.get().t(Str::NewSong)}</h2>
                         <form class="st-form" on:submit=on_create_submit>
                             <label class="st-field">
-                                <span>"Judul"</span>
+                                <span>{move || lang.get().t(Str::ColTitle)}</span>
                                 <input
                                     type="text"
                                     required=true
-                                    placeholder="Mis. Twinkle Star"
+                                    placeholder=move || lang.get().t(Str::TitlePlaceholder)
                                     prop:value=move || new_title.get()
                                     on:input=move |ev| new_title.set(event_target_value(&ev))
                                 />
@@ -1049,7 +1134,7 @@ mod ui {
 
                             <div class="st-form-row">
                                 <label class="st-field">
-                                    <span>"Tempo (BPM)"</span>
+                                    <span>{move || lang.get().t(Str::TempoBpm)}</span>
                                     <input
                                         type="number"
                                         min="20"
@@ -1061,7 +1146,7 @@ mod ui {
                                 </label>
 
                                 <label class="st-field">
-                                    <span>"Bilah"</span>
+                                    <span>{move || lang.get().t(Str::ColKeys)}</span>
                                     <select
                                         prop:value=move || new_keys.get().to_string()
                                         on:change=move |ev| {
@@ -1070,24 +1155,24 @@ mod ui {
                                             }
                                         }
                                     >
-                                        <option value="17">"17 bilah"</option>
-                                        <option value="10">"10 bilah"</option>
+                                        <option value="17">{move || lang.get().fmt(Fmt::Keys(17))}</option>
+                                        <option value="10">{move || lang.get().fmt(Fmt::Keys(10))}</option>
                                     </select>
                                 </label>
                             </div>
 
                             <label class="st-field">
-                                <span>"Tab angka (opsional)"</span>
+                                <span>{move || lang.get().t(Str::NumberTabOptional)}</span>
                                 <textarea
                                     rows="5"
-                                    placeholder="Contoh: 1 1 5 5 6 6 5:2"
+                                    placeholder=move || lang.get().t(Str::TabPlaceholder)
                                     prop:value=move || new_tab.get()
                                     on:input=move |ev| new_tab.set(event_target_value(&ev))
                                 />
                             </label>
 
                             {move || new_tab.get().trim().is_empty().then(|| view! {
-                                <p class="st-hint st-empty-tab-note">{MSG_EMPTY_TAB}</p>
+                                <p class="st-hint st-empty-tab-note">{move || lang.get().t(Str::EmptyTabNote)}</p>
                             })}
 
                             <button
@@ -1095,11 +1180,11 @@ mod ui {
                                 class="btn st-btn-primary st-submit"
                                 prop:disabled=move || creating.get()
                             >
-                                {move || if creating.get() { "Membuat…" } else { "Buat lagu" }}
+                                {move || lang.get().t(if creating.get() { Str::Creating } else { Str::CreateSong })}
                             </button>
 
-                            {move || create_err.get().map(|msg| view! {
-                                <p class="st-error" role="alert">{msg}</p>
+                            {move || create_err.get().map(|err| view! {
+                                <p class="st-error" role="alert">{move || err.text(lang.get())}</p>
                             })}
                         </form>
                     </section>
@@ -1108,14 +1193,14 @@ mod ui {
 
             // Dialog konfirmasi hapus lagu
             {move || delete_target.get().map(|target| {
-                let prompt = delete_confirm_text(&target.title);
+                let title = target.title.clone();
                 view! {
                     <div class="st-modal-backdrop" role="dialog" aria-modal="true">
                         <div class="st-modal">
-                            <h3>"Konfirmasi hapus"</h3>
-                            <p>{prompt}</p>
-                            {move || delete_err.get().map(|msg| view! {
-                                <p class="st-error" role="alert">{msg}</p>
+                            <h3>{move || lang.get().t(Str::ConfirmDeleteTitle)}</h3>
+                            <p>{move || delete_confirm_text(lang.get(), &title)}</p>
+                            {move || delete_err.get().map(|e| view! {
+                                <p class="st-error" role="alert">{move || studio_error_message(lang.get(), &e)}</p>
                             })}
                             <div class="st-modal-acts">
                                 <button
@@ -1126,14 +1211,14 @@ mod ui {
                                         delete_target.set(None);
                                         delete_err.set(None);
                                     }
-                                >"Batal"</button>
+                                >{move || lang.get().t(Str::Cancel)}</button>
                                 <button
                                     type="button"
                                     class="btn small st-btn-danger"
                                     prop:disabled=move || deleting.get()
                                     on:click=on_confirm_delete
                                 >
-                                    {move || if deleting.get() { "Menghapus…" } else { "Hapus" }}
+                                    {move || lang.get().t(if deleting.get() { Str::Deleting } else { Str::Delete })}
                                 </button>
                             </div>
                         </div>
@@ -1146,10 +1231,10 @@ mod ui {
                 view! {
                     <div class="st-modal-backdrop" role="dialog" aria-modal="true">
                         <div class="st-modal">
-                            <h3>"Ganti nama lagu"</h3>
+                            <h3>{move || lang.get().t(Str::RenameSongTitle)}</h3>
                             <form class="st-form" on:submit=on_rename_submit>
                                 <label class="st-field">
-                                    <span>"Judul"</span>
+                                    <span>{move || lang.get().t(Str::ColTitle)}</span>
                                     <input
                                         type="text"
                                         required=true
@@ -1158,15 +1243,15 @@ mod ui {
                                     />
                                 </label>
                                 <label class="st-field">
-                                    <span>"Artis (opsional)"</span>
+                                    <span>{move || lang.get().t(Str::ArtistOptional)}</span>
                                     <input
                                         type="text"
                                         prop:value=move || rename_artist.get()
                                         on:input=move |ev| rename_artist.set(event_target_value(&ev))
                                     />
                                 </label>
-                                {move || rename_err.get().map(|msg| view! {
-                                    <p class="st-error" role="alert">{msg}</p>
+                                {move || rename_err.get().map(|err| view! {
+                                    <p class="st-error" role="alert">{move || err.text(lang.get())}</p>
                                 })}
                                 <div class="st-modal-acts">
                                     <button
@@ -1177,13 +1262,13 @@ mod ui {
                                             rename_song.set(None);
                                             rename_err.set(None);
                                         }
-                                    >"Batal"</button>
+                                    >{move || lang.get().t(Str::Cancel)}</button>
                                     <button
                                         type="submit"
                                         class="btn small st-btn-primary"
                                         prop:disabled=move || rename_saving.get()
                                     >
-                                        {move || if rename_saving.get() { "Menyimpan…" } else { "Simpan" }}
+                                        {move || lang.get().t(if rename_saving.get() { Str::Saving } else { Str::Save })}
                                     </button>
                                 </div>
                             </form>
@@ -1201,17 +1286,17 @@ mod ui {
                 view! {
                     <div class="st-modal-backdrop" role="dialog" aria-modal="true">
                         <div class="st-modal">
-                            <h3>"Pasang sebagai:"</h3>
+                            <h3>{move || lang.get().t(Str::AttachAsTitle)}</h3>
                             <p class="st-modal-meta">
                                 <strong>{song_title}</strong>
                                 <br/>
                                 <span class="st-muted">{format!("{file_name} ({size_text})")}</span>
                             </p>
                             {move || uploading.get().then(|| view! {
-                                <p class="st-uploading" role="status">"Mengunggah…"</p>
+                                <p class="st-uploading" role="status">{move || lang.get().t(Str::Uploading)}</p>
                             })}
-                            {move || upload_err.get().map(|msg| view! {
-                                <p class="st-error" role="alert">{msg}</p>
+                            {move || upload_err.get().map(|e| view! {
+                                <p class="st-error" role="alert">{move || studio_error_message(lang.get(), &e)}</p>
                             })}
                             <div class="st-modal-acts">
                                 <button
@@ -1223,7 +1308,7 @@ mod ui {
                                     }
                                     prop:disabled=move || uploading.get()
                                     on:click=move |_| start_upload(AudioKind::Original)
-                                >"Asli"</button>
+                                >{move || lang.get().t(Str::Original)}</button>
                                 <button
                                     type="button"
                                     class=if suggested == AudioKind::Backing {
@@ -1233,7 +1318,7 @@ mod ui {
                                     }
                                     prop:disabled=move || uploading.get()
                                     on:click=move |_| start_upload(AudioKind::Backing)
-                                >"Tanpa vokal"</button>
+                                >{move || lang.get().t(Str::Instrumental)}</button>
                                 <button
                                     type="button"
                                     class="btn small"
@@ -1242,7 +1327,7 @@ mod ui {
                                         pending_upload.set(None);
                                         upload_err.set(None);
                                     }
-                                >"Batal"</button>
+                                >{move || lang.get().t(Str::Cancel)}</button>
                             </div>
                         </div>
                     </div>
@@ -1331,10 +1416,16 @@ mod tests {
         );
         assert_eq!(
             validate_audio_file("a.mp3", "", MAX_AUDIO_BYTES + 1),
-            Err(ERR_AUDIO_TOO_LARGE)
+            Err(AudioValidationError::TooLarge)
         );
-        assert!(validate_audio_file("a.mp3", "", 0).is_err());
-        assert!(validate_audio_file("doc.pdf", "application/pdf", 100).is_err());
+        assert_eq!(
+            validate_audio_file("a.mp3", "", 0),
+            Err(AudioValidationError::Empty)
+        );
+        assert_eq!(
+            validate_audio_file("doc.pdf", "application/pdf", 100),
+            Err(AudioValidationError::UnsupportedFormat)
+        );
     }
 
     #[test]
@@ -1383,19 +1474,56 @@ mod tests {
         assert_eq!(format_file_size(2048), "2.0 KB");
         assert_eq!(format_file_size(5 * 1024 * 1024), "5.0 MB");
         assert_eq!(
-            delete_confirm_text("Twinkle"),
+            delete_confirm_text(Lang::Id, "Twinkle"),
             "Hapus lagu \"Twinkle\"? Ini tidak bisa dibatalkan."
         );
         assert_eq!(
-            studio_error_message(&ApiError::Status(
-                409,
-                "Lagu sudah diubah di tempat lain. Muat ulang dulu.".into()
-            )),
+            delete_confirm_text(Lang::En, "Twinkle"),
+            "Delete \"Twinkle\"? This cannot be undone."
+        );
+        assert_eq!(
+            studio_error_message(
+                Lang::Id,
+                &ApiError::Status {
+                    status: 409,
+                    code: Some("conflict".into()),
+                    message: "Song was modified elsewhere. Reload first.".into(),
+                }
+            ),
             "Lagu sudah diubah di tempat lain. Muat ulang dulu."
         );
         assert_eq!(
-            studio_error_message(&ApiError::Status(404, String::new())),
+            studio_error_message(
+                Lang::En,
+                &ApiError::Status {
+                    status: 409,
+                    code: Some("conflict".into()),
+                    message: "Song was modified elsewhere. Reload first.".into(),
+                }
+            ),
+            "This song was changed elsewhere. Reload first."
+        );
+        assert_eq!(
+            studio_error_message(
+                Lang::Id,
+                &ApiError::Status {
+                    status: 404,
+                    code: None,
+                    message: String::new(),
+                }
+            ),
             "Lagu tidak ditemukan."
+        );
+        assert_eq!(
+            studio_error_message(
+                Lang::En,
+                &ApiError::Status {
+                    status: 500,
+                    code: Some("future_code".into()),
+                    message: "disk full".into(),
+                }
+            ),
+            "Server error: disk full"
         );
     }
 
@@ -1522,19 +1650,22 @@ mod tests {
     }
 
     #[test]
-    fn is_pitch_shift_error_matches_only_422_pitch_prefix() {
-        assert!(is_pitch_shift_error(&ApiError::Status(
-            422,
-            "Nada audio tidak bisa digeser: ffmpeg tidak ditemukan".into()
-        )));
-        assert!(!is_pitch_shift_error(&ApiError::Status(
-            422,
-            "semitones harus -12..12".into()
-        )));
-        assert!(!is_pitch_shift_error(&ApiError::Status(
-            500,
-            "Nada audio tidak bisa digeser: lain".into()
-        )));
+    fn is_pitch_shift_error_matches_only_422_pitch_code() {
+        assert!(is_pitch_shift_error(&ApiError::Status {
+            status: 422,
+            code: Some("pitch_shift_failed".into()),
+            message: "Audio pitch shift failed: ffmpeg not found".into(),
+        }));
+        assert!(!is_pitch_shift_error(&ApiError::Status {
+            status: 422,
+            code: Some("bad_semitones".into()),
+            message: "semitones must be -12..12".into(),
+        }));
+        assert!(!is_pitch_shift_error(&ApiError::Status {
+            status: 500,
+            code: Some("pitch_shift_failed".into()),
+            message: "other".into(),
+        }));
         assert!(!is_pitch_shift_error(&ApiError::Network("offline".into())));
     }
 }

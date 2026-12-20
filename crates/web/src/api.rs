@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     errors::{ApiError, parse_error_body},
-    studio::{ERR_AUDIO_TOO_LARGE, safe_file_size, validate_audio_file},
+    studio::{AudioValidationError, safe_file_size, validate_audio_file},
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -45,7 +45,12 @@ async fn send_json<T: DeserializeOwned>(
         if !resp.ok() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(ApiError::Status(status, parse_error_body(&body)));
+            let (code, message) = parse_error_body(&body);
+            return Err(ApiError::Status {
+                status,
+                code,
+                message,
+            });
         }
         resp.json::<T>()
             .await
@@ -72,7 +77,12 @@ async fn send_empty(
         if !resp.ok() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(ApiError::Status(status, parse_error_body(&body)));
+            let (code, message) = parse_error_body(&body);
+            return Err(ApiError::Status {
+                status,
+                code,
+                message,
+            });
         }
         Ok(())
     }
@@ -145,9 +155,17 @@ pub async fn upload_audio(
 ) -> Result<Song, ApiError> {
     let mime = match validate_audio_file(&file.name(), &file.type_(), safe_file_size(file.size())) {
         Ok(m) => m,
-        Err(msg) => {
-            let status = if msg == ERR_AUDIO_TOO_LARGE { 413 } else { 415 };
-            return Err(ApiError::Status(status, msg.to_string()));
+        Err(err) => {
+            let (status, code) = match err {
+                AudioValidationError::TooLarge => (413, "too_large"),
+                AudioValidationError::Empty => (415, "empty_audio"),
+                AudioValidationError::UnsupportedFormat => (415, "content_type_audio"),
+            };
+            return Err(ApiError::Status {
+                status,
+                code: Some(code.to_string()),
+                message: String::new(),
+            });
         }
     };
     let url = audio_url_with_rev(id, kind, rev);

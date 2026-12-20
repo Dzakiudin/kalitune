@@ -180,7 +180,15 @@ mod rt {
     use crate::{
         audio::{Backing, Synth},
         avsync::{self, AudioPlan, DriftStat},
+        i18n::{Fmt, Lang},
     };
+
+    /// Pemberitahuan iringan di editor Studio.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum StudioAudioNotice {
+        LoadFailed,
+        Blocked,
+    }
 
     /// Lama menunggu audio siap (detik) sebelum jatuh kembali ke jam internal.
     const BUFFER_GRACE_SEC: f64 = 5.0;
@@ -195,7 +203,7 @@ mod rt {
     pub struct StepOut {
         pub playhead: f64,
         pub ended: bool,
-        pub audio_msg: Option<&'static str>,
+        pub audio_msg: Option<StudioAudioNotice>,
         pub debug_text: Option<String>,
     }
 
@@ -378,12 +386,12 @@ mod rt {
             self.synth = None;
         }
 
-        pub fn audio_msg(&self) -> Option<&'static str> {
+        pub fn audio_msg(&self) -> Option<StudioAudioNotice> {
             let b = self.backing.as_ref()?;
             if b.failed() || self.slow {
-                Some("Iringan gagal dimuat")
+                Some(StudioAudioNotice::LoadFailed)
             } else if b.blocked() {
-                Some("Iringan tidak bisa diputar \u{2014} klik Putar lagi")
+                Some(StudioAudioNotice::Blocked)
             } else {
                 None
             }
@@ -478,7 +486,7 @@ mod rt {
         }
 
         /// Maju satu frame pemutaran: jalankan jam, petik not yang dilewati, dan hitung drift debug.
-        pub fn step(&mut self, now_ms: f64, song: &Song, playhead: f64) -> StepOut {
+        pub fn step(&mut self, now_ms: f64, song: &Song, playhead: f64, lang: Lang) -> StepOut {
             let dt = self
                 .last_time_ms
                 .map_or(0.0, |l| ((now_ms - l) / 1000.0).clamp(0.0, 0.1));
@@ -520,12 +528,11 @@ mod rt {
             let debug_text = if self.debug {
                 self.frames = self.frames.wrapping_add(1);
                 self.frames.is_multiple_of(6).then(|| {
-                    format!(
-                        "drift {:+.1} ms \u{00b7} maks {:.1} ms \u{00b7} n {}",
-                        self.debug_drift_now(song, next_beat),
-                        self.drift.max_abs_ms,
-                        self.drift.samples
-                    )
+                    lang.fmt(Fmt::DebugDrift {
+                        drift: self.debug_drift_now(song, next_beat),
+                        max: self.drift.max_abs_ms,
+                        n: self.drift.samples,
+                    })
                 })
             } else {
                 None
@@ -552,7 +559,7 @@ mod rt {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use rt::PlaybackRt;
+pub use rt::{PlaybackRt, StudioAudioNotice};
 
 #[cfg(test)]
 mod tests {

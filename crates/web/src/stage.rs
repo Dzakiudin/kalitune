@@ -10,7 +10,10 @@ use kalitune_core::{
 };
 use web_sys::CanvasRenderingContext2d as Ctx;
 
-use crate::geom::{is_chord, key_base, key_len, pill_height, tail_px, visible_range};
+use crate::{
+    geom::{is_chord, key_base, key_len, pill_height, tail_px, visible_range},
+    i18n::{Fmt, Lang, Str},
+};
 
 const FONT: &str = "Nunito, system-ui, sans-serif";
 
@@ -60,6 +63,7 @@ pub fn draw(
     cal: &Calibration,
     flash: &[f64],
     cv: CalView,
+    lang: Lang,
 ) {
     let Some(lay) = layout(cal.keys) else { return };
     let n = lay.len();
@@ -206,7 +210,7 @@ pub fn draw(
     }
 
     if player.waiting {
-        let t = "Petik not kuning, lalu ketuk layar / spasi";
+        let t = lang.t(Str::WaitPrompt);
         ctx.set_font(&format!("800 16px {FONT}"));
         let bw = ctx.measure_text(t).map(|m| m.width()).unwrap_or(300.0) + 28.0;
         ctx.set_fill_style_str("rgba(8,13,58,.78)");
@@ -220,7 +224,7 @@ pub fn draw(
 }
 
 /// Peringatan merah kecil di kiri atas untuk not yang tak punya jalur.
-pub fn draw_missing(ctx: &Ctx, missing: usize, keys: u8) {
+pub fn draw_missing(ctx: &Ctx, missing: usize, keys: u8, lang: Lang) {
     if missing == 0 {
         return;
     }
@@ -228,9 +232,5 @@ pub fn draw_missing(ctx: &Ctx, missing: usize, keys: u8) {
     ctx.set_font(&format!("700 13px {FONT}"));
     ctx.set_text_align("left");
     ctx.set_text_baseline("top");
-    let _ = ctx.fill_text(
-        &format!("{missing} not tidak ada di kalimba {keys} bilah (dilewati)"),
-        10.0,
-        10.0,
-    );
+    let _ = ctx.fill_text(&lang.fmt(Fmt::MissingTineNotes(missing, keys)), 10.0, 10.0);
 }

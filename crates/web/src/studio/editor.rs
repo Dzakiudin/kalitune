@@ -24,12 +24,12 @@ use web_sys::{
 };
 
 use super::{
-    MSG_EMPTY_TAB, WindowListener, audio_kind_label, draw, format_bpm, is_pitch_shift_error,
+    WindowListener, draw, format_bpm, is_pitch_shift_error,
     keys::{EdKey, editor_key, ignores_editor_key_target},
     merge_saved_audio, merge_server_audio,
     playback::{
-        PlaybackRt, TrackChoice, default_track_choice, follow_playhead_beat0, resolve_track,
-        start_beat_for_play,
+        PlaybackRt, StudioAudioNotice, TrackChoice, default_track_choice, follow_playhead_beat0,
+        resolve_track, start_beat_for_play,
     },
     prevent_window_file_drop, studio_error_message,
     timeline::{
@@ -38,7 +38,12 @@ use super::{
     },
     tools::ToolsPanel,
 };
-use crate::{api, avsync, errors::ApiError, fmt::bilah_label};
+use crate::{
+    api, avsync,
+    errors::ApiError,
+    fmt::bilah_label,
+    i18n::{Fmt, LangCtx, Str, use_lang},
+};
 
 /// Skala zoom bawaan (piksel per ketukan).
 const DEFAULT_PX_PER_BEAT: f64 = 80.0;
@@ -68,7 +73,7 @@ pub(super) enum EditorBanner {
     Ok(String),
     Err(String),
     Conflict,
-    PitchFailed(String),
+    PitchFailed(ApiError),
 }
 
 /// Status seretan pointer yang sedang berlangsung di kanvas.
@@ -137,10 +142,11 @@ pub(super) struct EditorUi {
     pub track_choice: RwSignal<TrackChoice>,
     pub audio_tracks: RwSignal<Vec<AudioTrack>>,
     pub sections: RwSignal<Vec<Section>>,
-    pub audio_msg: RwSignal<Option<&'static str>>,
+    pub audio_msg: RwSignal<Option<StudioAudioNotice>>,
     pub debug_text: RwSignal<String>,
     pub doc_tick: RwSignal<u64>,
     pub undo_tick: RwSignal<u64>,
+    pub lang: LangCtx,
 }
 
 type WaveformKey = (AudioKind, String);
@@ -173,12 +179,13 @@ pub(super) struct EditorRt {
     raf_cb: Option<Closure<dyn FnMut(f64)>>,
     observer: Option<(ResizeObserver, Closure<dyn FnMut()>)>,
     alive: Rc<Cell<bool>>,
+    lang: LangCtx,
 }
 
 pub(super) type SharedRt = Rc<RefCell<EditorRt>>;
 
 impl EditorRt {
-    fn new(song: Song, debug: bool) -> EditorRt {
+    fn new(song: Song, debug: bool, lang: LangCtx) -> EditorRt {
         let lane_pitches = lanes(song.keys);
         let lane_count = lane_pitches.len();
         let track_choice = default_track_choice(&song.audio);
@@ -216,6 +223,7 @@ impl EditorRt {
             raf_cb: None,
             observer: None,
             alive: Rc::new(Cell::new(true)),
+            lang,
         };
         rt.sync_backing_for_choice();
         rt
@@ -361,6 +369,7 @@ impl EditorRt {
             sec_per_bucket: *spb,
         });
 
+        let cur_lang = self.lang.get_untracked();
         match &self.drag {
             Some(DragState::Move { d_beat, d_lane, .. }) if *d_beat != 0.0 || *d_lane != 0 => {
                 let mut preview = Doc::new(self.doc.song.clone());
@@ -376,6 +385,7 @@ impl EditorRt {
                     self.playhead,
                     self.css_w,
                     self.css_h,
+                    cur_lang,
                 );
             }
             Some(DragState::Resize { d_dur, .. }) if *d_dur != 0.0 => {
@@ -392,6 +402,7 @@ impl EditorRt {
                     self.playhead,
                     self.css_w,
                     self.css_h,
+                    cur_lang,
                 );
             }
             _ => {
@@ -405,6 +416,7 @@ impl EditorRt {
                     self.playhead,
                     self.css_w,
                     self.css_h,
+                    cur_lang,
                 );
             }
         }
@@ -730,7 +742,10 @@ fn start_playback(shared: &SharedRt, ui: EditorUi) {
                 None
             } else {
                 let cur_playhead = rt.playhead;
-                let step = rt.playback.step(now_ms, &rt.doc.song, cur_playhead);
+                let cur_lang = rt.lang.get_untracked();
+                let step = rt
+                    .playback
+                    .step(now_ms, &rt.doc.song, cur_playhead, cur_lang);
                 rt.playhead = step.playhead;
 
                 let next_scroll =
@@ -1014,7 +1029,9 @@ async fn save_song_now(
         )
     };
     if song_snapshot.title.trim().is_empty() {
-        banner.set(Some(EditorBanner::Err("Judul wajib diisi.".to_string())));
+        banner.set(Some(EditorBanner::Err(
+            ui.lang.get_untracked().t(Str::ErrTitleRequired).to_string(),
+        )));
         return false;
     }
     saving.set(true);
@@ -1058,31 +1075,34 @@ async fn save_song_now(
                 sync_ui(&rt, ui);
             }
             saving.set(false);
+            let l = ui.lang.get_untracked();
             if pitch_changed {
                 banner.set(Some(EditorBanner::Ok(
-                    "Lagu tersimpan. Riwayat urungkan dikosongkan setelah nada iringan berubah."
-                        .to_string(),
+                    l.t(Str::SongSavedPitchCleared).to_string(),
                 )));
                 start_waveform_load(&shared);
             } else {
-                banner.set(Some(EditorBanner::Ok("Lagu tersimpan.".to_string())));
+                banner.set(Some(EditorBanner::Ok(l.t(Str::SongSaved).to_string())));
             }
             schedule_draw(&shared);
             true
         }
-        Err(ApiError::Status(409, _)) => {
+        Err(e) if e.is_status(409) || e.is_code("conflict") => {
             saving.set(false);
             banner.set(Some(EditorBanner::Conflict));
             false
         }
         Err(e) if is_pitch_shift_error(&e) => {
             saving.set(false);
-            banner.set(Some(EditorBanner::PitchFailed(studio_error_message(&e))));
+            banner.set(Some(EditorBanner::PitchFailed(e)));
             false
         }
         Err(e) => {
             saving.set(false);
-            banner.set(Some(EditorBanner::Err(studio_error_message(&e))));
+            banner.set(Some(EditorBanner::Err(studio_error_message(
+                ui.lang.get_untracked(),
+                &e,
+            ))));
             false
         }
     }
@@ -1091,6 +1111,7 @@ async fn save_song_now(
 /// Badan halaman `/studio/:id` (desktop). Dipanggil dari `StudioEditor` di `studio/mod.rs`.
 #[component]
 pub fn StudioEditorBody() -> impl IntoView {
+    let lang = use_lang();
     let params = use_params_map();
     let query = use_query_map();
     let navigate = use_navigate();
@@ -1107,12 +1128,12 @@ pub fn StudioEditorBody() -> impl IntoView {
     let empty_tab_initial = move || query.get().get("kosong").as_deref() == Some("1");
 
     view! {
-        <Suspense fallback=|| view! {
+        <Suspense fallback=move || view! {
             <div class="st-editor">
                 <header class="bar st-bar st-ed-bar">
                     <h1>"KaliTune Studio"</h1>
                 </header>
-                <main class="wrap state">"Memuat lagu…"</main>
+                <main class="wrap state">{move || lang.get().t(Str::LoadingSong)}</main>
             </div>
         }>
             {move || {
@@ -1129,17 +1150,17 @@ pub fn StudioEditorBody() -> impl IntoView {
                                         type="button"
                                         class="btn small"
                                         on:click=move |_| nav("/studio", Default::default())
-                                    >"← Kembali"</button>
+                                    >{move || lang.get().t(Str::BackArrow)}</button>
                                     <h1>"KaliTune Studio"</h1>
                                 </header>
                                 <main class="st-wrap">
                                     <section class="st-card state">
-                                        <p class="st-error">{studio_error_message(&e)}</p>
+                                        <p class="st-error">{move || studio_error_message(lang.get(), &e)}</p>
                                         <button
                                             type="button"
                                             class="btn small"
                                             on:click=move |_| attempt.update(|n| *n += 1)
-                                        >"Coba lagi"</button>
+                                        >{move || lang.get().t(Str::TryAgain)}</button>
                                     </section>
                                 </main>
                             </div>
@@ -1153,6 +1174,7 @@ pub fn StudioEditorBody() -> impl IntoView {
 
 #[component]
 fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
+    let lang = use_lang();
     let navigate = use_navigate();
     let song_id = song.id.clone();
 
@@ -1185,6 +1207,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
         debug_text: RwSignal::new(String::new()),
         doc_tick: RwSignal::new(0),
         undo_tick: RwSignal::new(0),
+        lang,
     };
 
     let grid_val = RwSignal::new("0.25".to_string());
@@ -1201,13 +1224,22 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
     let leaving_confirmed = RwSignal::new(false);
     let leave_via_back = RwSignal::new(false);
 
-    let shared: SharedRt = Rc::new(RefCell::new(EditorRt::new(song, debug)));
+    let shared: SharedRt = Rc::new(RefCell::new(EditorRt::new(song, debug, lang)));
     {
         let rt = shared.borrow();
         sync_ui(&rt, ui);
     }
     let shared_sv = StoredValue::new_local(Rc::clone(&shared));
     let _cleanup = StoredValue::new_local(EditorCleanup(Rc::clone(&shared)));
+
+    // Gambar ulang kanvas di frame berikutnya saat bahasa berganti.
+    {
+        let sh = Rc::clone(&shared);
+        Effect::new(move |_| {
+            lang.get();
+            schedule_draw(&sh);
+        });
+    }
 
     // Muat gelombang audio di latar belakang (non-blocking)
     start_waveform_load(&shared);
@@ -1318,7 +1350,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
             if ui.dirty.get_untracked() {
                 ev.prevent_default();
                 if let Ok(bue) = ev.dyn_into::<BeforeUnloadEvent>() {
-                    bue.set_return_value("Perubahan belum disimpan");
+                    bue.set_return_value(lang.get_untracked().t(Str::UnsavedChangesTitle));
                 }
             }
         });
@@ -1460,9 +1492,11 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                         rej
                     };
                     if rejected > 0 {
-                        let arah = if dir > 0 { "dinaikkan" } else { "diturunkan" };
-                        banner.set(Some(EditorBanner::Ok(format!(
-                            "{rejected} not tidak bisa {arah} satu oktaf (keluar jangkauan bilah)."
+                        banner.set(Some(EditorBanner::Ok(lang.get_untracked().fmt(
+                            Fmt::OctaveRejected {
+                                count: rejected,
+                                up: dir > 0,
+                            },
                         ))));
                     }
                     schedule_draw(&sh_key);
@@ -1998,16 +2032,18 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
             match api::delete_audio(&id, kind, Some(rev)).await {
                 Ok(saved) => {
                     on_audio_deleted(&sh, ui, kind, saved);
-                    banner.set(Some(EditorBanner::Ok(format!(
-                        "Iringan {} dihapus.",
-                        audio_kind_label(kind)
-                    ))));
+                    banner.set(Some(EditorBanner::Ok(
+                        lang.get_untracked().fmt(Fmt::BackingDeleted(kind)),
+                    )));
                 }
-                Err(ApiError::Status(409, _)) => {
+                Err(e) if e.is_status(409) || e.is_code("conflict") => {
                     banner.set(Some(EditorBanner::Conflict));
                 }
                 Err(e) => {
-                    banner.set(Some(EditorBanner::Err(studio_error_message(&e))));
+                    banner.set(Some(EditorBanner::Err(studio_error_message(
+                        lang.get_untracked(),
+                        &e,
+                    ))));
                 }
             }
             audio_busy.set(false);
@@ -2073,10 +2109,13 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                     (rt.doc.song.id.clone(), rt.doc.song.title.clone())
                 };
                 match api::play_on_phone(&id).await {
-                    Ok(()) => banner.set(Some(EditorBanner::Ok(format!(
-                        "Mengirim \"{title}\" ke HP."
+                    Ok(()) => banner.set(Some(EditorBanner::Ok(
+                        lang.get_untracked().fmt(Fmt::SentToPhone(&title)),
+                    ))),
+                    Err(e) => banner.set(Some(EditorBanner::Err(studio_error_message(
+                        lang.get_untracked(),
+                        &e,
                     )))),
-                    Err(e) => banner.set(Some(EditorBanner::Err(studio_error_message(&e)))),
                 }
                 sending_phone.set(false);
             });
@@ -2113,13 +2152,16 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                             sync_ui(&rt, ui);
                         }
                         banner.set(Some(EditorBanner::Ok(
-                            "Lagu dimuat ulang dari server.".to_string(),
+                            lang.get_untracked().t(Str::ReloadedFromServer).to_string(),
                         )));
                         start_waveform_load(&sh);
                         schedule_draw(&sh);
                     }
                     Err(e) => {
-                        banner.set(Some(EditorBanner::Err(studio_error_message(&e))));
+                        banner.set(Some(EditorBanner::Err(studio_error_message(
+                            lang.get_untracked(),
+                            &e,
+                        ))));
                     }
                 }
                 reloading.set(false);
@@ -2178,20 +2220,20 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                         type="button"
                         class="btn small"
                         on:click=on_back
-                    >"← Kembali"</button>
+                    >{move || lang.get().t(Str::BackArrow)}</button>
                     <input
                         type="text"
                         class="st-ed-title"
-                        aria-label="Judul lagu"
-                        placeholder="Judul lagu"
+                        aria-label=move || lang.get().t(Str::SongTitleAria)
+                        placeholder=move || lang.get().t(Str::SongTitleAria)
                         prop:value=move || ui.title.get()
                         on:input=on_title_input
                     />
                     <input
                         type="text"
                         class="st-ed-artist"
-                        aria-label="Artis"
-                        placeholder="Artis"
+                        aria-label=move || lang.get().t(Str::ArtistAria)
+                        placeholder=move || lang.get().t(Str::ArtistAria)
                         prop:value=move || ui.artist.get()
                         on:input=on_artist_input
                     />
@@ -2201,7 +2243,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                     <button
                         type="button"
                         class=move || if ui.playing.get() { "btn small st-btn-playing" } else { "btn small" }
-                        title="Putar / Jeda (Spasi)"
+                        title=move || lang.get().t(Str::PlayPauseTitle)
                         prop:disabled=move || {
                             !ui.playing.get()
                                 && ui.note_count.get() == 0
@@ -2209,32 +2251,32 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                         }
                         on:click=on_play_toggle
                     >
-                        {move || if ui.playing.get() { "Jeda" } else { "Putar" }}
+                        {move || lang.get().t(if ui.playing.get() { Str::Pause } else { Str::StudioPlay })}
                     </button>
 
                     <label class="st-ed-grid">
-                        <span>"Iringan"</span>
+                        <span>{move || lang.get().t(Str::Backing)}</span>
                         <select
-                            aria-label="Pilih iringan"
+                            aria-label=move || lang.get().t(Str::SelectBackingAria)
                             prop:value=move || ui.track_choice.get().as_value()
                             on:change=on_track_change
                         >
                             <option
                                 value="backing"
                                 prop:disabled=move || !ui.audio_tracks.get().iter().any(|t| t.kind == AudioKind::Backing)
-                            >"Tanpa vokal"</option>
+                            >{move || lang.get().t(Str::Instrumental)}</option>
                             <option
                                 value="original"
                                 prop:disabled=move || !ui.audio_tracks.get().iter().any(|t| t.kind == AudioKind::Original)
-                            >"Asli"</option>
-                            <option value="off">"Mati"</option>
+                            >{move || lang.get().t(Str::Original)}</option>
+                            <option value="off">{move || lang.get().t(Str::Off)}</option>
                         </select>
                     </label>
 
                     <label class="st-ed-grid">
-                        <span>"Grid"</span>
+                        <span>{move || lang.get().t(Str::Grid)}</span>
                         <select
-                            aria-label="Grid ketukan"
+                            aria-label=move || lang.get().t(Str::BeatGridAria)
                             prop:value=move || grid_val.get()
                             on:change=on_grid_change
                         >
@@ -2247,27 +2289,27 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                     <button
                         type="button"
                         class="btn small"
-                        title="Urungkan (Ctrl+Z)"
+                        title=move || lang.get().t(Str::UndoTitle)
                         prop:disabled=move || !ui.can_undo.get()
                         on:click=on_undo
-                    >"Urungkan"</button>
+                    >{move || lang.get().t(Str::Undo)}</button>
 
                     <button
                         type="button"
                         class="btn small"
-                        title="Ulangi (Ctrl+Y / Ctrl+Shift+Z)"
+                        title=move || lang.get().t(Str::RedoTitle)
                         prop:disabled=move || !ui.can_redo.get()
                         on:click=on_redo
-                    >"Ulangi"</button>
+                    >{move || lang.get().t(Str::Redo)}</button>
 
                     <button
                         type="button"
                         class="btn small st-btn-primary"
-                        title="Simpan (Ctrl+S)"
+                        title=move || lang.get().t(Str::SaveTitle)
                         prop:disabled=move || !ui.dirty.get() || saving.get()
                         on:click=on_save
                     >
-                        {move || if saving.get() { "Menyimpan…" } else { "Simpan" }}
+                        {move || lang.get().t(if saving.get() { Str::Saving } else { Str::Save })}
                     </button>
 
                     <button
@@ -2276,7 +2318,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                         prop:disabled=move || saving.get() || sending_phone.get()
                         on:click=on_play_phone
                     >
-                        {move || if sending_phone.get() { "Mengirim…" } else { "Coba di HP" }}
+                        {move || lang.get().t(if sending_phone.get() { Str::Sending } else { Str::TryOnPhone })}
                     </button>
 
                     <button
@@ -2287,18 +2329,18 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                             blur_active();
                             tools_open.update(|v| *v = !*v);
                         }
-                    >"Alat"</button>
+                    >{move || lang.get().t(Str::Tools)}</button>
                 </div>
             </header>
 
             {move || show_empty_notice.get().then(|| view! {
                 <div class="st-ed-banners">
                     <div class="st-banner st-banner-ok" role="status">
-                        <span>{MSG_EMPTY_TAB}</span>
+                        <span>{move || lang.get().t(Str::EmptyTabNote)}</span>
                         <button
                             type="button"
                             class="st-banner-close"
-                            aria-label="Tutup pesan"
+                            aria-label=move || lang.get().t(Str::DismissMessage)
                             on:click=move |_| show_empty_notice.set(false)
                         >"×"</button>
                     </div>
@@ -2313,7 +2355,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                             <button
                                 type="button"
                                 class="st-banner-close"
-                                aria-label="Tutup pesan"
+                                aria-label=move || lang.get().t(Str::DismissMessage)
                                 on:click=move |_| banner.set(None)
                             >"×"</button>
                         </div>
@@ -2326,7 +2368,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                             <button
                                 type="button"
                                 class="st-banner-close"
-                                aria-label="Tutup pesan"
+                                aria-label=move || lang.get().t(Str::DismissMessage)
                                 on:click=move |_| banner.set(None)
                             >"×"</button>
                         </div>
@@ -2335,7 +2377,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                 EditorBanner::Conflict => view! {
                     <div class="st-ed-banners">
                         <div class="st-banner st-banner-err" role="alert">
-                            <span>"Lagu sudah diubah di tempat lain. Muat ulang dulu."</span>
+                            <span>{move || lang.get().t(Str::ErrConflict)}</span>
                             <div class="st-banner-acts">
                                 <button
                                     type="button"
@@ -2343,37 +2385,37 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                                     prop:disabled=move || reloading.get()
                                     on:click=on_reload_discard.clone()
                                 >
-                                    {move || if reloading.get() {
-                                        "Memuat ulang…"
+                                    {move || lang.get().t(if reloading.get() {
+                                        Str::Reloading
                                     } else {
-                                        "Muat ulang (buang perubahan)"
-                                    }}
+                                        Str::ReloadDiscard
+                                    })}
                                 </button>
                                 <button
                                     type="button"
                                     class="st-banner-close"
-                                    aria-label="Tutup pesan"
+                                    aria-label=move || lang.get().t(Str::DismissMessage)
                                     on:click=move |_| banner.set(None)
                                 >"×"</button>
                             </div>
                         </div>
                     </div>
                 }.into_any(),
-                EditorBanner::PitchFailed(msg) => view! {
+                EditorBanner::PitchFailed(err) => view! {
                     <div class="st-ed-banners">
                         <div class="st-banner st-banner-err" role="alert">
-                            <span>{msg}</span>
+                            <span>{move || studio_error_message(lang.get(), &err)}</span>
                             <div class="st-banner-acts">
                                 <button
                                     type="button"
                                     class="btn small"
                                     prop:disabled=move || saving.get()
                                     on:click=on_save_without_pitch
-                                >"Simpan tanpa menggeser iringan"</button>
+                                >{move || lang.get().t(Str::SaveWithoutPitch)}</button>
                                 <button
                                     type="button"
                                     class="st-banner-close"
-                                    aria-label="Tutup pesan"
+                                    aria-label=move || lang.get().t(Str::DismissMessage)
                                     on:click=move |_| banner.set(None)
                                 >"×"</button>
                             </div>
@@ -2393,8 +2435,14 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                         on:pointercancel=on_pointer_cancel
                         on:lostpointercapture=on_lost_pointer_capture
                     />
-                    {move || ui.audio_msg.get().map(|m| view! {
-                        <div class="notice" role="status">{m}</div>
+                    {move || ui.audio_msg.get().map(|m| {
+                        let key = match m {
+                            StudioAudioNotice::LoadFailed => Str::AudioLoadFailed,
+                            StudioAudioNotice::Blocked => Str::AudioBlockedClick,
+                        };
+                        view! {
+                            <div class="notice" role="status">{move || lang.get().t(key)}</div>
+                        }
                     })}
                     {is_debug.then(|| view! {
                         <div class="debugbox">{move || ui.debug_text.get()}</div>
@@ -2416,20 +2464,20 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                 <div class="st-ed-meta">
                     <span class="st-num">{move || format!("{} BPM", format_bpm(ui.bpm.get()))}</span>
                     <span>"·"</span>
-                    <span>{move || bilah_label(ui.keys.get())}</span>
+                    <span>{move || bilah_label(lang.get(), ui.keys.get())}</span>
                     <span>"·"</span>
-                    <span class="st-num">{move || format!("{} not", ui.note_count.get())}</span>
+                    <span class="st-num">{move || lang.get().fmt(Fmt::NoteCount(ui.note_count.get()))}</span>
                     <span>"·"</span>
-                    <span class="st-num">{move || format!("{} dipilih", ui.sel_count.get())}</span>
+                    <span class="st-num">{move || lang.get().fmt(Fmt::SelectedCount(ui.sel_count.get()))}</span>
                     <span>"·"</span>
-                    <span class="st-num">{move || format!("Ketukan {:.2}", ui.playhead.get())}</span>
+                    <span class="st-num">{move || lang.get().fmt(Fmt::BeatPos(ui.playhead.get()))}</span>
                 </div>
 
                 <div class="st-ed-nav">
                     <input
                         type="range"
                         class="st-ed-scroll"
-                        aria-label="Gulir lini waktu"
+                        aria-label=move || lang.get().t(Str::ScrollTimelineAria)
                         min="0"
                         max=move || format!("{:.1}", ui.scroll_max.get())
                         step="0.25"
@@ -2440,14 +2488,14 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                     <button
                         type="button"
                         class="btn small st-ed-zoom-btn"
-                        aria-label="Perkecil zoom"
+                        aria-label=move || lang.get().t(Str::ZoomOutAria)
                         on:click=on_zoom_out
                     >"−"</button>
                     <span class="st-num st-ed-zoom-pct">{move || format!("{}%", ui.zoom_pct.get())}</span>
                     <button
                         type="button"
                         class="btn small st-ed-zoom-btn"
-                        aria-label="Perbesar zoom"
+                        aria-label=move || lang.get().t(Str::ZoomInAria)
                         on:click=on_zoom_in
                     >"+"</button>
                 </div>
@@ -2456,8 +2504,8 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
             {move || confirm_leave.get().then(|| view! {
                 <div class="st-modal-backdrop" role="dialog" aria-modal="true">
                     <div class="st-modal">
-                        <h3>"Perubahan belum disimpan"</h3>
-                        <p>"Buang perubahan yang belum disimpan?"</p>
+                        <h3>{move || lang.get().t(Str::UnsavedChangesTitle)}</h3>
+                        <p>{move || lang.get().t(Str::DiscardChangesPrompt)}</p>
                         <div class="st-modal-acts">
                             <button
                                 type="button"
@@ -2466,40 +2514,36 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                                     confirm_leave.set(false);
                                     leave_via_back.set(false);
                                 }
-                            >"Batal"</button>
+                            >{move || lang.get().t(Str::Cancel)}</button>
                             <button
                                 type="button"
                                 class="btn small st-btn-danger"
                                 on:click=on_confirm_leave.clone()
-                            >"Buang & kembali"</button>
+                            >{move || lang.get().t(Str::DiscardAndBack)}</button>
                         </div>
                     </div>
                 </div>
             })}
 
             {move || confirm_delete_audio.get().map(|kind| {
-                let prompt = format!(
-                    "Hapus iringan {}? File audio akan dihapus dari lagu ini.",
-                    audio_kind_label(kind)
-                );
                 view! {
                     <div class="st-modal-backdrop" role="dialog" aria-modal="true">
                         <div class="st-modal">
-                            <h3>"Hapus iringan"</h3>
-                            <p>{prompt}</p>
+                            <h3>{move || lang.get().t(Str::DeleteBackingTitle)}</h3>
+                            <p>{move || lang.get().fmt(Fmt::DeleteBackingPrompt(kind))}</p>
                             <div class="st-modal-acts">
                                 <button
                                     type="button"
                                     class="btn small"
                                     prop:disabled=move || audio_busy.get()
                                     on:click=move |_| confirm_delete_audio.set(None)
-                                >"Batal"</button>
+                                >{move || lang.get().t(Str::Cancel)}</button>
                                 <button
                                     type="button"
                                     class="btn small st-btn-danger"
                                     prop:disabled=move || audio_busy.get() || saving.get()
                                     on:click=on_confirm_delete_audio
-                                >"Hapus"</button>
+                                >{move || lang.get().t(Str::Delete)}</button>
                             </div>
                         </div>
                     </div>

@@ -7,8 +7,11 @@ use serde::Deserialize;
 
 use crate::{avsync, controls::TrackPref};
 
-/// Pesan yang ditampilkan di daftar lagu saat lagu yang sedang dilatih dihapus di laptop.
-pub const MSG_DELETED_ON_LAPTOP: &str = "Lagu ini dihapus di laptop.";
+/// Pemberitahuan sementara di daftar lagu HP (diformat sesuai bahasa aktif).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListNotice {
+    DeletedOnLaptop,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveEvent {
@@ -129,7 +132,7 @@ mod wasm {
     use wasm_bindgen::{JsCast, closure::Closure};
     use web_sys::{Event, EventSource, EventTarget, MessageEvent};
 
-    use super::{LiveEvent, MSG_DELETED_ON_LAPTOP, is_studio_path, parse_event, practice_song_id};
+    use super::{ListNotice, LiveEvent, is_studio_path, parse_event, practice_song_id};
     use crate::api;
 
     /// Jeda (ms) sebelum membuat ulang `EventSource` bila koneksi masuk status `CLOSED`.
@@ -217,7 +220,7 @@ mod wasm {
     #[derive(Clone, Copy)]
     pub struct LiveCtx {
         pub list_tick: RwSignal<u32>,
-        pub list_notice: RwSignal<Option<String>>,
+        pub list_notice: RwSignal<Option<ListNotice>>,
         pub song_reload: RwSignal<Option<SongReload>>,
         next_seq: StoredValue<u64>,
     }
@@ -447,8 +450,7 @@ mod wasm {
                     }
                     LiveEvent::Deleted(id) => {
                         if current_id.as_deref() == Some(id.as_str()) {
-                            live.list_notice
-                                .set(Some(MSG_DELETED_ON_LAPTOP.to_string()));
+                            live.list_notice.set(Some(ListNotice::DeletedOnLaptop));
                             live.bump_list();
                             navigate("/", Default::default());
                         } else if path == "/" {

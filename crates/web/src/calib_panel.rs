@@ -6,6 +6,7 @@ use wasm_bindgen::{JsCast, closure::Closure};
 
 use crate::{
     calib_ops::{self, Nudge},
+    i18n::{Fmt, Str, use_lang},
     practice::{Rt, Shared},
 };
 
@@ -29,11 +30,8 @@ impl Repeater {
 }
 
 /// Tombol nudge: sekali saat ditekan, berulang setelah 350 ms ditahan; Enter/Spasi sekali.
-fn nudge_btn(
-    label: &'static str,
-    aria: &'static str,
-    act: impl Fn() + Clone + 'static,
-) -> impl IntoView {
+fn nudge_btn(label: &'static str, aria: Str, act: impl Fn() + Clone + 'static) -> impl IntoView {
+    let lang = use_lang();
     let rep = StoredValue::new_local(Repeater::default());
     let stop = move || rep.update_value(Repeater::stop);
     let down = {
@@ -68,7 +66,7 @@ fn nudge_btn(
         <button
             type="button"
             class="btn small nudge"
-            aria-label=aria
+            aria-label=move || lang.get().t(aria)
             on:pointerdown=down
             on:pointerup=move |_| stop()
             on:pointerleave=move |_| stop()
@@ -130,6 +128,7 @@ pub fn CalibPanel(
     cal_tick: RwSignal<u32>,
     song_keys: RwSignal<u8>,
 ) -> impl IntoView {
+    let lang = use_lang();
     let ed = Editor {
         shared: StoredValue::new_local(shared),
         snap: RwSignal::new(Calibration::default_for(
@@ -141,14 +140,14 @@ pub fn CalibPanel(
     let snap = ed.snap;
     let mini = RwSignal::new(false);
     let mm_open = RwSignal::new(false);
-    let mm_msg = RwSignal::new(String::new());
+    let mm_err = RwSignal::new(false);
 
     Effect::new(move |_| {
         cal_tick.track();
         if open.get() {
             ed.sync();
         } else {
-            mm_msg.set(String::new());
+            mm_err.set(false);
         }
     });
 
@@ -194,7 +193,7 @@ pub fn CalibPanel(
     };
     // Masukan mm: angka > 0, selain itu tampilan dikembalikan ke nilai tersimpan.
     let on_mm_tot = move |ev| {
-        mm_msg.set(String::new());
+        mm_err.set(false);
         match parse(&ev).filter(|&v| v > 0.0) {
             Some(v) => {
                 ed.edit(|c, _, _| c.mm_tot = v);
@@ -203,7 +202,7 @@ pub fn CalibPanel(
         }
     };
     let on_mm_tine = move |ev| {
-        mm_msg.set(String::new());
+        mm_err.set(false);
         match parse(&ev).filter(|&v| v > 0.0) {
             Some(v) => {
                 ed.edit(|c, _, _| c.mm_tine = v);
@@ -213,15 +212,11 @@ pub fn CalibPanel(
     };
     let on_apply = move |_| {
         let ok = ed.edit(|c, _, _| c.apply_mm()).unwrap_or(false);
-        mm_msg.set(if ok {
-            String::new()
-        } else {
-            "Isi lebar total dan lebar 1 bilah dengan angka > 0; lebar total harus lebih besar dari lebar 1 bilah.".to_string()
-        });
+        mm_err.set(!ok);
     };
     let on_reset = move |_| {
         ed.edit(|c, w, h| *c = calib_ops::reset_keep_keys(c, w, h));
-        mm_msg.set(String::new());
+        mm_err.set(false);
     };
     let on_zero = move |_| {
         ed.edit(|c, _, _| calib_ops::zero_tines(c));
@@ -231,16 +226,21 @@ pub fn CalibPanel(
         open.set(false);
     };
 
-    let sel_text = move || match selected.get() {
-        Some(i) => {
-            let k = snap.get().keys;
-            let name = layout(k)
-                .and_then(|l| l.get(i))
-                .map_or(String::new(), |t| format!(" (nada {})", t.digit));
-            let dx = snap.get().tine_dx.get(i).copied().unwrap_or(0.0);
-            format!("Bilah {}{name}: {dx:+} px", i + 1)
+    let sel_text = move || {
+        let l = lang.get();
+        match selected.get() {
+            Some(i) => {
+                let k = snap.get().keys;
+                let digit = layout(k).and_then(|lay| lay.get(i)).map(|t| t.digit);
+                let dx = snap.get().tine_dx.get(i).copied().unwrap_or(0.0);
+                l.fmt(Fmt::CalSelectedTine {
+                    index: i + 1,
+                    digit,
+                    dx,
+                })
+            }
+            None => l.t(Str::CalTapLane).to_string(),
         }
-        None => "Ketuk sebuah jalur di layar".to_string(),
     };
 
     view! {
@@ -252,46 +252,44 @@ pub fn CalibPanel(
                 format!("width:{}px;height:{}px", 85.6 * ppm, 53.98 * ppm)
             }
         >
-            "Tempel kartu ATM/KTP di sini" <br/> "lalu samakan ukurannya"
+            {move || lang.get().t(Str::CalCardLine1)} <br/> {move || lang.get().t(Str::CalCardLine2)}
         </div>
         <section class="calp" class:hidden=move || !open.get() class:min=move || mini.get()>
             <div class="top">
-                <h2>"Kalibrasi"</h2>
+                <h2>{move || lang.get().t(Str::Calibrate)}</h2>
                 <button type="button" class="btn small" on:click=move |_| mini.update(|m| *m = !*m)>
-                    {move || if mini.get() { "Buka" } else { "Kecilkan" }}
+                    {move || lang.get().t(if mini.get() { Str::CalExpand } else { Str::CalMinimize })}
                 </button>
             </div>
             <div class="body">
-                <p>
-                    "Letakkan HP di belakang kalimba. Geser di layar untuk memindah bilah. Tarik bulatan kuning kiri/kanan sampai tiap jalur pas di belakang bilah aslinya. Garis putih = ujung bilah tempat dipetik."
-                </p>
+                <p>{move || lang.get().t(Str::CalIntro)}</p>
                 <div class="row">
-                    <span>"Jumlah bilah"</span>
+                    <span>{move || lang.get().t(Str::CalKeyCount)}</span>
                     <select prop:value=move || snap.get().keys.to_string() on:change=on_keys>
-                        <option value="17">"17 bilah"</option>
-                        <option value="10">"10 bilah"</option>
+                        <option value="17">{move || lang.get().fmt(Fmt::Keys(17))}</option>
+                        <option value="10">{move || lang.get().fmt(Fmt::Keys(10))}</option>
                     </select>
                 </div>
                 <p class="note" class:hidden=move || snap.get().keys == song_keys.get()>
-                    {move || format!("Lagu ini untuk {} bilah", song_keys.get())}
+                    {move || lang.get().fmt(Fmt::SongForKeys(song_keys.get()))}
                 </p>
                 <div class="row">
-                    <span>"Lebar total"</span>
-                    {nudge_btn("−", "Kurangi lebar total", nudge_main(Nudge::Width, -1))}
-                    {nudge_btn("+", "Tambah lebar total", nudge_main(Nudge::Width, 1))}
+                    <span>{move || lang.get().t(Str::CalTotalWidth)}</span>
+                    {nudge_btn("−", Str::CalAriaWidthDec, nudge_main(Nudge::Width, -1))}
+                    {nudge_btn("+", Str::CalAriaWidthInc, nudge_main(Nudge::Width, 1))}
                 </div>
                 <div class="row">
-                    <span>"Geser"</span>
-                    {nudge_btn("←", "Geser ke kiri", nudge_main(Nudge::Shift, -1))}
-                    {nudge_btn("→", "Geser ke kanan", nudge_main(Nudge::Shift, 1))}
+                    <span>{move || lang.get().t(Str::CalShift)}</span>
+                    {nudge_btn("←", Str::CalAriaShiftLeft, nudge_main(Nudge::Shift, -1))}
+                    {nudge_btn("→", Str::CalAriaShiftRight, nudge_main(Nudge::Shift, 1))}
                 </div>
                 <div class="row">
-                    <span>"Garis petik"</span>
-                    {nudge_btn("↑", "Garis petik naik", nudge_main(Nudge::Line, 1))}
-                    {nudge_btn("↓", "Garis petik turun", nudge_main(Nudge::Line, -1))}
+                    <span>{move || lang.get().t(Str::CalPluckLine)}</span>
+                    {nudge_btn("↑", Str::CalAriaLineUp, nudge_main(Nudge::Line, 1))}
+                    {nudge_btn("↓", Str::CalAriaLineDown, nudge_main(Nudge::Line, -1))}
                 </div>
                 <div class="row">
-                    <span>"Lebar bilah"</span>
+                    <span>{move || lang.get().t(Str::CalKeyWidth)}</span>
                     <input
                         type="range" min="30" max="100"
                         prop:value=move || snap.get().tw.to_string()
@@ -299,7 +297,7 @@ pub fn CalibPanel(
                     />
                 </div>
                 <div class="row">
-                    <span>"Jarak not"</span>
+                    <span>{move || lang.get().t(Str::CalNoteSpacing)}</span>
                     <input
                         type="range" min="40" max="240"
                         prop:value=move || snap.get().ppb.to_string()
@@ -307,26 +305,28 @@ pub fn CalibPanel(
                     />
                 </div>
                 <div class="row">
-                    <span>"Urutan"</span>
+                    <span>{move || lang.get().t(Str::CalOrder)}</span>
                     <button type="button" class="btn small" class:on=move || snap.get().flip on:click=on_flip>
-                        "Balik kiri–kanan"
+                        {move || lang.get().t(Str::CalFlip)}
                     </button>
                 </div>
                 <div class="row">
-                    <span>"Per bilah"</span>
+                    <span>{move || lang.get().t(Str::CalPerKey)}</span>
                     <button
                         type="button" class="btn small"
                         class:on=move || per_tine.get()
                         on:click=move |_| per_tine.update(|p| *p = !*p)
                     >
-                        "Atur per bilah"
+                        {move || lang.get().t(Str::CalAdjustPerKey)}
                     </button>
-                    <button type="button" class="btn small" on:click=on_zero>"Nol-kan per bilah"</button>
+                    <button type="button" class="btn small" on:click=on_zero>
+                        {move || lang.get().t(Str::CalZeroPerKey)}
+                    </button>
                 </div>
                 <div class="row" class:hidden=move || !per_tine.get()>
                     <span class="sel">{sel_text}</span>
-                    {nudge_btn("←", "Geser bilah terpilih ke kiri", nudge_sel(-1))}
-                    {nudge_btn("→", "Geser bilah terpilih ke kanan", nudge_sel(1))}
+                    {nudge_btn("←", Str::CalAriaTineLeft, nudge_sel(-1))}
+                    {nudge_btn("→", Str::CalAriaTineRight, nudge_sel(1))}
                 </div>
                 <details on:toggle=move |ev| {
                     mm_open.set(
@@ -335,19 +335,19 @@ pub fn CalibPanel(
                             .is_some_and(|d| d.open()),
                     );
                 }>
-                    <summary>"Ukuran asli (mm)"</summary>
-                    <p>"1. Tempel kartu ATM/KTP di kotak kuning, geser slider sampai ukurannya sama persis."</p>
+                    <summary>{move || lang.get().t(Str::CalRealSize)}</summary>
+                    <p>{move || lang.get().t(Str::CalStep1)}</p>
                     <div class="row">
-                        <span>"Takar layar"</span>
+                        <span>{move || lang.get().t(Str::CalScreenScale)}</span>
                         <input
                             type="range" min="2" max="14" step="0.01"
                             prop:value=move || snap.get().ppm.to_string()
                             on:input=on_ppm
                         />
                     </div>
-                    <p>"2. Ukur kalimbamu pakai penggaris."</p>
+                    <p>{move || lang.get().t(Str::CalStep2)}</p>
                     <div class="row">
-                        <span>"Tepi kiri → kanan"</span>
+                        <span>{move || lang.get().t(Str::CalLeftToRight)}</span>
                         <input
                             type="number" min="20" max="400" step="0.5"
                             prop:value=move || snap.get().mm_tot.to_string()
@@ -356,7 +356,7 @@ pub fn CalibPanel(
                         " mm"
                     </div>
                     <div class="row">
-                        <span>"Lebar 1 bilah"</span>
+                        <span>{move || lang.get().t(Str::CalSingleKeyWidth)}</span>
                         <input
                             type="number" min="1" max="30" step="0.5"
                             prop:value=move || snap.get().mm_tine.to_string()
@@ -364,15 +364,21 @@ pub fn CalibPanel(
                         />
                         " mm"
                     </div>
-                    <p class="hint">"Tepi kiri bilah paling kiri sampai tepi kanan bilah paling kanan."</p>
+                    <p class="hint">{move || lang.get().t(Str::CalRulerHint)}</p>
                     <div class="row">
-                        <button type="button" class="btn small" on:click=on_apply>"Terapkan ukuran"</button>
+                        <button type="button" class="btn small" on:click=on_apply>
+                            {move || lang.get().t(Str::CalApplySize)}
+                        </button>
                     </div>
-                    <p class="note">{move || mm_msg.get()}</p>
+                    <p class="note">{move || if mm_err.get() { lang.get().t(Str::CalMmError) } else { "" }}</p>
                 </details>
                 <div class="acts">
-                    <button type="button" class="btn small" on:click=on_reset>"Reset"</button>
-                    <button type="button" class="btn small on" on:click=on_done>"Selesai"</button>
+                    <button type="button" class="btn small" on:click=on_reset>
+                        {move || lang.get().t(Str::Reset)}
+                    </button>
+                    <button type="button" class="btn small on" on:click=on_done>
+                        {move || lang.get().t(Str::Done)}
+                    </button>
                 </div>
             </div>
         </section>

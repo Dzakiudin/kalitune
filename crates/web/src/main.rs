@@ -2,6 +2,8 @@
 mod errors;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod fmt;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod i18n;
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod geom;

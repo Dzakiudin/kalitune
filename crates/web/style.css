@@ -13,6 +13,17 @@ a { color: inherit; text-decoration: none; }
 .bar { background: var(--bar); padding: 14px 16px; display: flex; align-items: center; gap: 12px;
   position: sticky; top: 0; }
 .bar h1 { margin: 0; font-size: 22px; color: var(--accent); font-weight: 800; }
+.home-bar { justify-content: space-between; }
+.lang-pick { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700;
+  color: #d5dbfb; }
+.lang-pick-label { white-space: nowrap; font-size: 12px; color: #c7cdf5; }
+.lang-pick select { min-height: 36px; padding: 0 8px; border-radius: 10px;
+  border: 2px solid var(--btn-border); background: var(--btn); color: var(--ink);
+  font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
+@media (max-width: 480px) {
+  .home-bar .lang-pick { flex-direction: column; align-items: flex-end; gap: 2px; }
+  .home-bar .lang-pick-label { font-size: 11px; }
+}
 .wrap { max-width: 640px; margin: 0 auto; padding: 16px; }
 .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; min-width: 48px;
   padding: 0 18px; background: var(--btn); color: var(--ink); border: 2px solid var(--btn-border);

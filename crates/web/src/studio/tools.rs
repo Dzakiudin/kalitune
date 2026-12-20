@@ -4,6 +4,8 @@
 
 use kalitune_core::song::Note;
 
+use crate::i18n::{Fmt, Lang};
+
 /// Batas jeda antar ketukan (ms): lebih dari 2 detik memulai ulang hitungan.
 const TAP_MAX_GAP_MS: f64 = 2000.0;
 
@@ -65,8 +67,8 @@ pub fn shift_notes(notes: &mut [Note], offset_beat: f64) {
 
 /// Nama baku untuk penanda bagian baru.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub fn next_section_name(existing_count: usize) -> String {
-    format!("Bagian {}", existing_count + 1)
+pub fn next_section_name(lang: Lang, existing_count: usize) -> String {
+    lang.fmt(Fmt::SectionDefaultName(existing_count + 1))
 }
 
 /// Label pecahan untuk nilai grid dari `kalitune_core::transpose::GRIDS`.
@@ -157,7 +159,7 @@ mod ui {
     };
     use crate::{
         api,
-        errors::ApiError,
+        i18n::{Fmt, LangCtx, Str, use_lang},
         studio::{
             audio_kind_label,
             editor::{
@@ -169,19 +171,16 @@ mod ui {
     };
 
     /// Unduh teks tab sebagai file `.txt` lalu lepas object URL.
-    fn download_txt(filename: &str, text: &str) -> Result<(), &'static str> {
-        let win = web_sys::window().ok_or("Jendela browser tidak tersedia.")?;
-        let doc = win.document().ok_or("Dokumen tidak tersedia.")?;
+    fn download_txt(filename: &str, text: &str) -> Result<(), ()> {
+        let win = web_sys::window().ok_or(())?;
+        let doc = win.document().ok_or(())?;
         let parts = js_sys::Array::of1(&JsValue::from_str(text));
         let bag = BlobPropertyBag::new();
         bag.set_type("text/plain;charset=utf-8");
-        let blob = Blob::new_with_str_sequence_and_options(&parts, &bag)
-            .map_err(|_| "Gagal membuat file tab.")?;
-        let url = Url::create_object_url_with_blob(&blob).map_err(|_| "Gagal membuat tautan.")?;
-        let el = doc
-            .create_element("a")
-            .map_err(|_| "Gagal membuat elemen unduh.")?;
-        let a: HtmlAnchorElement = el.dyn_into().map_err(|_| "Gagal membuat tautan unduh.")?;
+        let blob = Blob::new_with_str_sequence_and_options(&parts, &bag).map_err(|_| ())?;
+        let url = Url::create_object_url_with_blob(&blob).map_err(|_| ())?;
+        let el = doc.create_element("a").map_err(|_| ())?;
+        let a: HtmlAnchorElement = el.dyn_into().map_err(|_| ())?;
         a.set_href(&url);
         a.set_download(filename);
         if let Some(body) = doc.body() {
@@ -212,8 +211,9 @@ mod ui {
     }
 
     /// Salin teks ke papan klip; jika tidak tersedia (mis. HTTP LAN), pilih teks textarea
-    /// dan tampilkan `"Salin manual (Ctrl+C)"`.
+    /// dan tampilkan pesan salin manual.
     fn copy_text_or_fallback(
+        lang: LangCtx,
         text: String,
         ta_ref: NodeRef<html::Textarea>,
         status: RwSignal<Option<String>>,
@@ -235,17 +235,17 @@ mod ui {
 
         let Some(clip) = clipboard else {
             select_export_textarea(&ta_ref);
-            status.set(Some("Salin manual (Ctrl+C)".to_string()));
+            status.set(Some(lang.get_untracked().t(Str::CopyManual).to_string()));
             return;
         };
 
         let promise = clip.write_text(&text);
         spawn_local(async move {
             match JsFuture::from(promise).await {
-                Ok(_) => status.set(Some("Tab disalin.".to_string())),
+                Ok(_) => status.set(Some(lang.get_untracked().t(Str::TabCopied).to_string())),
                 Err(_) => {
                     select_export_textarea(&ta_ref);
-                    status.set(Some("Salin manual (Ctrl+C)".to_string()));
+                    status.set(Some(lang.get_untracked().t(Str::CopyManual).to_string()));
                 }
             }
         });
@@ -261,6 +261,7 @@ mod ui {
         shared_sv: StoredValue<SharedRt, LocalStorage>,
         ui: EditorUi,
     ) -> impl IntoView {
+        let lang = use_lang();
         let local_name = RwSignal::new(initial_name);
         let editing = RwSignal::new(false);
 
@@ -302,7 +303,7 @@ mod ui {
                 <button
                     type="button"
                     class="st-sec-beat st-num"
-                    title="Lompat ke bagian ini"
+                    title=move || lang.get().t(Str::JumpToSectionTitle)
                     on:click=move |_| {
                         blur_active();
                         let sh = shared_sv.with_value(Rc::clone);
@@ -312,7 +313,7 @@ mod ui {
                 <input
                     type="text"
                     class="st-sec-name"
-                    aria-label=format!("Nama bagian {}", idx + 1)
+                    aria-label=move || lang.get().fmt(Fmt::SectionNameAria(idx + 1))
                     prop:value=move || local_name.get()
                     on:focus=move |_| editing.set(true)
                     on:input=move |ev: Event| local_name.set(event_target_value(&ev))
@@ -332,7 +333,7 @@ mod ui {
                 <button
                     type="button"
                     class="btn small st-btn-danger st-sec-del"
-                    aria-label="Hapus bagian"
+                    aria-label=move || lang.get().t(Str::DeleteSectionAria)
                     on:click=move |_| {
                         blur_active();
                         let sh = shared_sv.with_value(Rc::clone);
@@ -348,7 +349,7 @@ mod ui {
                         }
                         schedule_draw(&sh);
                     }
-                >"Hapus"</button>
+                >{move || lang.get().t(Str::Delete)}</button>
             </li>
         }
     }
@@ -364,6 +365,7 @@ mod ui {
         audio_busy: RwSignal<bool>,
         saving: RwSignal<bool>,
     ) -> impl IntoView {
+        let lang = use_lang();
         // State lokal input tempo & ketuk tempo
         let bpm_input = RwSignal::new(format_bpm(ui.bpm.get_untracked()));
         let bpm_editing = RwSignal::new(false);
@@ -488,9 +490,7 @@ mod ui {
                     Some(bpm) => {
                         let label = format_bpm(bpm);
                         bpm_input.set(label.clone());
-                        tap_status.set(Some(format!(
-                            "Terukur: {label} BPM (diterapkan setelah jeda 2 dtk)"
-                        )));
+                        tap_status.set(Some(lang.get_untracked().fmt(Fmt::TapMeasured(&label))));
                         // Terapkan sekali setelah jeda 2 detik agar seluruh rangkaian ketukan jadi 1 langkah undo.
                         let apply_later = apply.clone();
                         let slot = tap_timer.with_value(|g| Rc::clone(&g.0));
@@ -498,8 +498,10 @@ mod ui {
                         let cb = Closure::<dyn FnMut()>::new(move || {
                             slot_clear.borrow_mut().take();
                             apply_later(bpm);
+                            let applied = format_bpm(bpm);
                             bpm_input.set(format_bpm(ui.bpm.get_untracked()));
-                            tap_status.set(Some(format!("Diterapkan: {} BPM", format_bpm(bpm))));
+                            tap_status
+                                .set(Some(lang.get_untracked().fmt(Fmt::TapApplied(&applied))));
                         });
                         if let Ok(handle) = win
                             .set_timeout_with_callback_and_timeout_and_arguments_0(
@@ -511,7 +513,7 @@ mod ui {
                         }
                     }
                     None => {
-                        tap_status.set(Some("Ketuk lagi untuk hitung tempo…".to_string()));
+                        tap_status.set(Some(lang.get_untracked().t(Str::TapAgain).to_string()));
                     }
                 }
             }
@@ -597,9 +599,10 @@ mod ui {
                     sync_ui(&rt, ui);
                     (res.snapped, res.octave_moved)
                 };
-                transpose_msg.set(Some(format!(
-                    "{snapped} not digeser ke bilah terdekat, {octave_moved} not dipindah oktaf"
-                )));
+                transpose_msg.set(Some(lang.get_untracked().fmt(Fmt::TransposeResult {
+                    snapped,
+                    octave_moved,
+                })));
                 schedule_draw(&sh);
             }
         };
@@ -626,11 +629,12 @@ mod ui {
                     }
                     changed
                 };
+                let l = lang.get_untracked();
                 if changed {
-                    quant_msg.set(Some("Not dirapikan ke grid.".to_string()));
+                    quant_msg.set(Some(l.t(Str::QuantizedOk).to_string()));
                     schedule_draw(&sh);
                 } else {
-                    quant_msg.set(Some("Semua not sudah sejajar grid.".to_string()));
+                    quant_msg.set(Some(l.t(Str::QuantizedAlready).to_string()));
                 }
             }
         };
@@ -654,7 +658,7 @@ mod ui {
         let on_copy_tab = move |_| {
             blur_active();
             let text = export_text.get_untracked();
-            copy_text_or_fallback(text, export_ta_ref, export_status);
+            copy_text_or_fallback(lang, text, export_ta_ref, export_status);
         };
 
         let on_download_tab = {
@@ -664,9 +668,10 @@ mod ui {
                 let filename =
                     shared_sv.with_value(|sh| format!("{}.txt", sh.borrow().doc.song.id));
                 let text = export_text.get_untracked();
+                let l = lang.get_untracked();
                 match download_txt(&filename, &text) {
-                    Ok(()) => export_status.set(Some(format!("Mengunduh {filename}."))),
-                    Err(msg) => export_status.set(Some(msg.to_string())),
+                    Ok(()) => export_status.set(Some(l.fmt(Fmt::DownloadingFile(&filename)))),
+                    Err(()) => export_status.set(Some(l.t(Str::DownloadFailed).to_string())),
                 }
             }
         };
@@ -676,9 +681,10 @@ mod ui {
             let sh = Rc::clone(&shared);
             move |append_at_playhead: bool| {
                 blur_active();
+                let l = lang.get_untracked();
                 let src = import_src.get_untracked();
                 if src.trim().is_empty() {
-                    import_msg.set(Some("Tempel tab angka terlebih dahulu.".to_string()));
+                    import_msg.set(Some(l.t(Str::PasteTabFirst).to_string()));
                     return;
                 }
                 let (keys, playhead) = {
@@ -688,12 +694,9 @@ mod ui {
                 let mut parsed = parse_tab(&src, keys);
                 if parsed.notes.is_empty() {
                     if parsed.missing > 0 {
-                        import_msg.set(Some(format!(
-                            "Tidak ada not yang cocok ({} not dilewati karena di luar bilah).",
-                            parsed.missing
-                        )));
+                        import_msg.set(Some(l.fmt(Fmt::ImportNoMatch(parsed.missing))));
                     } else {
-                        import_msg.set(Some("Tab tidak berisi not yang valid.".to_string()));
+                        import_msg.set(Some(l.t(Str::TabNoValidNotes).to_string()));
                     }
                     return;
                 }
@@ -714,17 +717,13 @@ mod ui {
                 }
                 schedule_draw(&sh);
                 let msg = if append_at_playhead {
-                    if skipped > 0 {
-                        format!(
-                            "{count} not ditambahkan di ketukan {playhead:.2} ({skipped} not dilewati)."
-                        )
-                    } else {
-                        format!("{count} not ditambahkan di ketukan {playhead:.2}.")
-                    }
-                } else if skipped > 0 {
-                    format!("{count} not diimpor ({skipped} not dilewati).")
+                    l.fmt(Fmt::ImportInserted {
+                        count,
+                        playhead,
+                        skipped,
+                    })
                 } else {
-                    format!("{count} not diimpor.")
+                    l.fmt(Fmt::ImportReplaced { count, skipped })
                 };
                 import_msg.set(Some(msg));
             }
@@ -738,7 +737,7 @@ mod ui {
                 {
                     let mut rt = sh.borrow_mut();
                     let beat = (rt.playhead.max(0.0) * 100.0).round() / 100.0;
-                    let name = next_section_name(rt.doc.song.sections.len());
+                    let name = next_section_name(lang.get_untracked(), rt.doc.song.sections.len());
                     rt.doc.set_meta(|s| {
                         s.sections.push(Section { beat, name });
                         s.sections.sort_by(|a, b| a.beat.total_cmp(&b.beat));
@@ -768,10 +767,12 @@ mod ui {
                 if audio_busy.get_untracked() || saving.get_untracked() {
                     return;
                 }
-                if let Err(msg) =
+                if let Err(err) =
                     validate_audio_file(&file.name(), &file.type_(), safe_file_size(file.size()))
                 {
-                    banner.set(Some(EditorBanner::Err(msg.to_string())));
+                    banner.set(Some(EditorBanner::Err(
+                        lang.get_untracked().t(err.str_key()).to_string(),
+                    )));
                     return;
                 }
                 let (song_id, rev) = {
@@ -785,19 +786,22 @@ mod ui {
                     match api::upload_audio(&song_id, kind, file, Some(rev)).await {
                         Ok(saved) => {
                             let needs_shift = on_audio_replaced(&sh_async, ui, kind, saved);
+                            let l = lang.get_untracked();
                             let msg = if needs_shift {
-                                "Nada iringan baru belum digeser; simpan untuk menggesernya."
-                                    .to_string()
+                                l.t(Str::NewBackingNeedsShift).to_string()
                             } else {
-                                format!("Iringan {} diperbarui.", audio_kind_label(kind))
+                                l.fmt(Fmt::BackingUpdated(kind))
                             };
                             banner.set(Some(EditorBanner::Ok(msg)));
                         }
-                        Err(ApiError::Status(409, _)) => {
+                        Err(e) if e.is_status(409) || e.is_code("conflict") => {
                             banner.set(Some(EditorBanner::Conflict));
                         }
                         Err(e) => {
-                            banner.set(Some(EditorBanner::Err(studio_error_message(&e))));
+                            banner.set(Some(EditorBanner::Err(studio_error_message(
+                                lang.get_untracked(),
+                                &e,
+                            ))));
                         }
                     }
                     audio_busy.set(false);
@@ -849,17 +853,17 @@ mod ui {
         };
 
         view! {
-            <aside class="st-ed-tools" class:hidden=move || !open.get() aria-label="Alat lagu">
+            <aside class="st-ed-tools" class:hidden=move || !open.get() aria-label=move || lang.get().t(Str::SongToolsAria)>
                 // 1. Tempo & Ketuk tempo
                 <section class="st-tool-sec">
-                    <h3>"Tempo"</h3>
+                    <h3>{move || lang.get().t(Str::Tempo)}</h3>
                     <div class="st-tool-row">
                         <label class="st-tool-inline">
-                            <span>"BPM"</span>
+                            <span>{move || lang.get().t(Str::ColBpm)}</span>
                             <input
                                 type="number"
                                 class="st-tool-num"
-                                aria-label="Tempo BPM"
+                                aria-label=move || lang.get().t(Str::TempoBpmAria)
                                 min="20"
                                 max="300"
                                 step="0.1"
@@ -875,7 +879,7 @@ mod ui {
                             type="button"
                             class="btn small"
                             on:click=on_tap_tempo
-                        >"Ketuk tempo"</button>
+                        >{move || lang.get().t(Str::TapTempo)}</button>
                     </div>
                     {move || tap_status.get().map(|m| view! {
                         <p class="st-tool-note">{m}</p>
@@ -884,12 +888,12 @@ mod ui {
 
                 // 2. Offset audio
                 <section class="st-tool-sec">
-                    <h3>"Offset audio"</h3>
+                    <h3>{move || lang.get().t(Str::AudioOffset)}</h3>
                     <div class="st-tool-row">
                         <input
                             type="number"
                             class="st-tool-num"
-                            aria-label="Offset audio (detik)"
+                            aria-label=move || lang.get().t(Str::AudioOffsetAria)
                             step="0.01"
                             prop:value=move || offset_input.get()
                             on:focus=move |_| offset_editing.set(true)
@@ -898,7 +902,7 @@ mod ui {
                             on:blur=on_offset_blur
                             on:keydown=on_offset_keydown
                         />
-                        <span class="st-tool-unit">"detik"</span>
+                        <span class="st-tool-unit">{move || lang.get().t(Str::UnitSec)}</span>
                     </div>
                     <div class="st-tool-row">
                         <button
@@ -919,12 +923,12 @@ mod ui {
 
                 // 3. Transposisi
                 <section class="st-tool-sec">
-                    <h3>"Transposisi"</h3>
+                    <h3>{move || lang.get().t(Str::Transpose)}</h3>
                     <div class="st-tool-row">
                         <button
                             type="button"
                             class="btn small"
-                            aria-label="Turunkan 1 semitone"
+                            aria-label=move || lang.get().t(Str::TransposeDownAria)
                             prop:disabled=move || saving.get() || at_min_transpose()
                             on:click={
                                 let f = do_transpose.clone();
@@ -939,7 +943,7 @@ mod ui {
                         <button
                             type="button"
                             class="btn small"
-                            aria-label="Naikkan 1 semitone"
+                            aria-label=move || lang.get().t(Str::TransposeUpAria)
                             prop:disabled=move || saving.get() || at_max_transpose()
                             on:click=move |_| do_transpose(1)
                         >"+1"</button>
@@ -947,16 +951,16 @@ mod ui {
                     {move || transpose_msg.get().map(|m| view! {
                         <p class="st-tool-result" role="status">{m}</p>
                     })}
-                    <p class="st-tool-note">"Nada iringan ikut digeser saat disimpan (butuh ffmpeg)"</p>
+                    <p class="st-tool-note">{move || lang.get().t(Str::TransposeFfmpegNote)}</p>
                 </section>
 
                 // 4. Kuantisasi
                 <section class="st-tool-sec">
-                    <h3>"Kuantisasi"</h3>
+                    <h3>{move || lang.get().t(Str::Quantize)}</h3>
                     <div class="st-tool-row">
                         <select
                             class="st-tool-sel"
-                            aria-label="Grid kuantisasi"
+                            aria-label=move || lang.get().t(Str::QuantizeGridAria)
                             prop:value=move || quant_grid.get()
                             on:change=move |ev: Event| {
                                 quant_grid.set(event_target_value(&ev));
@@ -973,7 +977,7 @@ mod ui {
                             type="button"
                             class="btn small"
                             on:click=on_quantize
-                        >"Rapikan ke grid"</button>
+                        >{move || lang.get().t(Str::SnapToGrid)}</button>
                     </div>
                     {move || quant_msg.get().map(|m| view! {
                         <p class="st-tool-result" role="status">{m}</p>
@@ -982,13 +986,13 @@ mod ui {
 
                 // 5. Tab angka (Ekspor & Impor)
                 <section class="st-tool-sec">
-                    <h3>"Tab angka"</h3>
+                    <h3>{move || lang.get().t(Str::NumberTab)}</h3>
                     <div class="st-tool-row">
                         <button
                             type="button"
                             class="btn small"
                             on:click=on_export_tab
-                        >"Ekspor tab"</button>
+                        >{move || lang.get().t(Str::ExportTab)}</button>
                     </div>
                     {move || export_open.get().then(|| view! {
                         <div class="st-tool-block">
@@ -996,7 +1000,7 @@ mod ui {
                                 class="st-tool-tab"
                                 rows="4"
                                 readonly=true
-                                aria-label="Hasil ekspor tab"
+                                aria-label=move || lang.get().t(Str::ExportedTabAria)
                                 node_ref=export_ta_ref
                                 prop:value=move || export_text.get()
                             />
@@ -1004,7 +1008,7 @@ mod ui {
                                 let sk = export_skipped.get();
                                 (sk > 0).then(|| view! {
                                     <p class="st-tool-warn">
-                                        {format!("{sk} not di luar bilah tidak bisa ditulis ke tab.")}
+                                        {move || lang.get().fmt(Fmt::ExportSkipped(sk))}
                                     </p>
                                 })
                             }}
@@ -1013,12 +1017,12 @@ mod ui {
                                     type="button"
                                     class="btn small"
                                     on:click=on_copy_tab
-                                >"Salin"</button>
+                                >{move || lang.get().t(Str::Copy)}</button>
                                 <button
                                     type="button"
                                     class="btn small"
                                     on:click=on_download_tab
-                                >"Unduh .txt"</button>
+                                >{move || lang.get().t(Str::DownloadTxt)}</button>
                             </div>
                             {move || export_status.get().map(|m| view! {
                                 <p class="st-tool-result" role="status">{m}</p>
@@ -1027,12 +1031,12 @@ mod ui {
                     })}
 
                     <div class="st-tool-block">
-                        <label class="st-tool-sublabel">"Impor tab"</label>
+                        <label class="st-tool-sublabel">{move || lang.get().t(Str::ImportTab)}</label>
                         <textarea
                             class="st-tool-tab"
                             rows="3"
-                            aria-label="Impor tab angka"
-                            placeholder="Contoh: 1 1 5 5 6 6 5:2"
+                            aria-label=move || lang.get().t(Str::ImportTabAria)
+                            placeholder=move || lang.get().t(Str::TabPlaceholder)
                             prop:value=move || import_src.get()
                             on:input=move |ev: Event| import_src.set(event_target_value(&ev))
                         />
@@ -1044,12 +1048,12 @@ mod ui {
                                     let f = run_import.clone();
                                     move |_| f(false)
                                 }
-                            >"Ganti semua not"</button>
+                            >{move || lang.get().t(Str::ReplaceAllNotes)}</button>
                             <button
                                 type="button"
                                 class="btn small"
                                 on:click=move |_| run_import(true)
-                            >"Tambahkan di playhead"</button>
+                            >{move || lang.get().t(Str::InsertAtPlayhead)}</button>
                         </div>
                         {move || import_msg.get().map(|m| view! {
                             <p class="st-tool-result" role="status">{m}</p>
@@ -1060,15 +1064,15 @@ mod ui {
                 // 6. Penanda bagian
                 <section class="st-tool-sec">
                     <div class="st-tool-head">
-                        <h3>"Bagian"</h3>
+                        <h3>{move || lang.get().t(Str::Sections)}</h3>
                         <button
                             type="button"
                             class="btn small"
                             on:click=on_add_section
-                        >"Tambah di playhead"</button>
+                        >{move || lang.get().t(Str::AddAtPlayhead)}</button>
                     </div>
                     <Show when=move || ui.sections.with(Vec::is_empty)>
-                        <p class="st-tool-note">"Belum ada penanda bagian."</p>
+                        <p class="st-tool-note">{move || lang.get().t(Str::NoSectionsYet)}</p>
                     </Show>
                     <Show when=move || !ui.sections.with(Vec::is_empty)>
                         <ul class="st-sec-list">
@@ -1093,15 +1097,14 @@ mod ui {
 
                 // 7. Iringan (daftar track Asli / Tanpa vokal)
                 <section class="st-tool-sec">
-                    <h3>"Iringan"</h3>
+                    <h3>{move || lang.get().t(Str::Backing)}</h3>
                     <div class="st-track-list">
                         {[AudioKind::Original, AudioKind::Backing].into_iter().map(|kind| {
                             let upload_fn = on_upload_track.clone();
-                            let label = audio_kind_label(kind);
                             view! {
                                 <div class="st-track-item">
                                     <div class="st-track-info">
-                                        <strong>{label}</strong>
+                                        <strong>{move || audio_kind_label(lang.get(), kind)}</strong>
                                         {move || {
                                             let tracks = ui.audio_tracks.get();
                                             match tracks.into_iter().find(|t| t.kind == kind) {
@@ -1117,7 +1120,7 @@ mod ui {
                                                     };
                                                     view! { <span class="st-muted st-track-file">{detail}</span> }.into_any()
                                                 }
-                                                None => view! { <span class="st-muted">"Belum ada"</span> }.into_any(),
+                                                None => view! { <span class="st-muted">{move || lang.get().t(Str::TrackNone)}</span> }.into_any(),
                                             }
                                         }}
                                     </div>
@@ -1128,7 +1131,7 @@ mod ui {
                                         >
                                             {move || {
                                                 let has = ui.audio_tracks.get().iter().any(|t| t.kind == kind);
-                                                if has { "Ganti file" } else { "Pasang file" }
+                                                lang.get().t(if has { Str::ReplaceFile } else { Str::AttachFile })
                                             }}
                                             <input
                                                 type="file"
@@ -1149,7 +1152,7 @@ mod ui {
                                                         blur_active();
                                                         confirm_delete_audio.set(Some(kind));
                                                     }
-                                                >"Hapus"</button>
+                                                >{move || lang.get().t(Str::Delete)}</button>
                                             })
                                         }}
                                     </div>

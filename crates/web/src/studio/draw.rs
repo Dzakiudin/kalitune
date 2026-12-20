@@ -8,6 +8,7 @@ use kalitune_core::{edit::lanes, layout::digit_dots, player::audio_beat, song::S
 use web_sys::CanvasRenderingContext2d as Ctx;
 
 use super::timeline::{View, Waveform, note_rect, visible_note_indices, visible_peak_range};
+use crate::i18n::{Lang, Str};
 
 const FONT: &str = "Nunito, system-ui, sans-serif";
 
@@ -198,6 +199,7 @@ pub fn draw(
     playhead: f64,
     w: f64,
     h: f64,
+    lang: Lang,
 ) {
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return;
@@ -386,7 +388,7 @@ pub fn draw(
     ctx.set_font(&format!("700 11px {FONT}"));
     ctx.set_text_align("center");
     ctx.set_text_baseline("middle");
-    let _ = ctx.fill_text("Bilah", view.left * 0.5, view.top * 0.5);
+    let _ = ctx.fill_text(lang.t(Str::ColKeys), view.left * 0.5, view.top * 0.5);
 
     ctx.save();
     ctx.begin_path();

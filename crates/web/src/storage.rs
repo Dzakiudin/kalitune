@@ -22,3 +22,13 @@ pub fn save<T: Serialize>(key: &str, value: &T) {
         let _ = s.set_item(key, &json);
     }
 }
+
+pub fn load_str(key: &str) -> Option<String> {
+    store()?.get_item(key).ok().flatten()
+}
+
+pub fn save_str(key: &str, value: &str) {
+    if let Some(s) = store() {
+        let _ = s.set_item(key, value);
+    }
+}

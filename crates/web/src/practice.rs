@@ -37,11 +37,19 @@ use crate::{
         ramp_for, round_half, section_at, section_loop_range, seek_beat, speed_to_pct,
     },
     errors::ApiError,
-    live::{self, LiveCtx, ReloadKind},
+    i18n::{Fmt, Lang, LangCtx, LangPicker, Str, use_lang},
+    live::{self, ListNotice, LiveCtx, ReloadKind},
     stage::{self, CalView},
     storage::{self, KEY_PREFS, cal_key},
     wake,
 };
+
+/// Jenis pemberitahuan iringan di halaman latihan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioNotice {
+    LoadFailed,
+    Blocked,
+}
 
 /// Sinyal yang dibaca/ditulis loop rAF.
 #[derive(Clone, Copy)]
@@ -57,11 +65,13 @@ struct Ui {
     /// Dinaikkan tiap kalibrasi berubah dari sisi panggung (seret, panah) agar panel menyegarkan diri.
     cal_tick: RwSignal<u32>,
     /// Pemberitahuan iringan (tidak memblokir).
-    audio_msg: RwSignal<Option<&'static str>>,
+    audio_msg: RwSignal<Option<AudioNotice>>,
     /// Teks bacaan `?debug=1`.
     debug_text: RwSignal<String>,
     /// Indeks bagian lagu yang sedang aktif (`section_at`).
     active_section: RwSignal<Option<usize>>,
+    /// Bahasa antarmuka aktif (dibaca di rAF agar kanvas ikut berganti di frame berikutnya).
+    lang: LangCtx,
 }
 
 /// Seretan kalibrasi yang sedang berjalan: apa yang dipegang, titik awal, dan kalibrasi awal.
@@ -285,12 +295,12 @@ impl Rt {
     }
 
     /// Pesan iringan untuk pengguna (None bila tak ada masalah).
-    fn audio_msg(&self) -> Option<&'static str> {
+    fn audio_msg(&self) -> Option<AudioNotice> {
         let b = self.backing.as_ref()?;
         if b.failed() || self.slow {
-            Some("Iringan gagal dimuat")
+            Some(AudioNotice::LoadFailed)
         } else if b.blocked() {
-            Some("Iringan tidak bisa diputar \u{2014} ketuk Main lagi")
+            Some(AudioNotice::Blocked)
         } else {
             None
         }
@@ -493,7 +503,7 @@ impl Rt {
     }
 
     /// Satu frame; true bila lagu selesai.
-    fn frame(&mut self, now: f64, playing: bool) -> bool {
+    fn frame(&mut self, now: f64, playing: bool, lang: Lang) -> bool {
         let dt = self
             .last
             .map_or(0.0, |l| ((now - l) / 1000.0).clamp(0.0, 0.1));
@@ -570,9 +580,10 @@ impl Rt {
                 per_tine: self.per_tine,
                 selected: self.selected,
             },
+            lang,
         );
         if !self.calibrating {
-            stage::draw_missing(&self.ctx, self.missing, self.cal.keys);
+            stage::draw_missing(&self.ctx, self.missing, self.cal.keys, lang);
         }
         ended
     }
@@ -757,13 +768,11 @@ fn spawn_reload(env: ReloadEnv, my_gen: u64, kind: ReloadKind, can_retry: bool) 
                     }
                 }
             }
-            Err(ApiError::Status(404, _)) => {
+            Err(ApiError::Status { status: 404, .. }) => {
                 if !env.alive.load(Ordering::Relaxed) || env.reload_gen.get() != my_gen {
                     return;
                 }
-                env.live
-                    .list_notice
-                    .set(Some(live::MSG_DELETED_ON_LAPTOP.to_string()));
+                env.live.list_notice.set(Some(ListNotice::DeletedOnLaptop));
                 env.live.bump_list();
                 (env.navigate)("/", Default::default());
             }
@@ -915,7 +924,8 @@ fn start_loop(shared: Shared, alive: Arc<AtomicBool>, ui: Ui) {
         let mut ended = false;
         if let Some(rt) = shared.borrow_mut().as_mut() {
             rt.sync_ui(ui);
-            ended = rt.frame(now, ui.playing.get_untracked());
+            let cur_lang = ui.lang.get_untracked();
+            ended = rt.frame(now, ui.playing.get_untracked(), cur_lang);
             let pct = speed_to_pct(rt.player.speed);
             if ui.speed_pct.get_untracked() != pct {
                 ui.speed_pct.set(pct);
@@ -927,12 +937,11 @@ fn start_loop(shared: Shared, alive: Arc<AtomicBool>, ui: Ui) {
             if rt.debug {
                 rt.frames = rt.frames.wrapping_add(1);
                 if rt.frames % 6 == 0 {
-                    ui.debug_text.set(format!(
-                        "drift {:+.1} ms · maks {:.1} ms · n {}",
-                        rt.debug_drift_now(),
-                        rt.drift.max_abs_ms,
-                        rt.drift.samples
-                    ));
+                    ui.debug_text.set(cur_lang.fmt(Fmt::DebugDrift {
+                        drift: rt.debug_drift_now(),
+                        max: rt.drift.max_abs_ms,
+                        n: rt.drift.samples,
+                    }));
                 }
             }
             let f = progress_fraction(rt.player.beat, rt.len);
@@ -958,6 +967,7 @@ fn start_loop(shared: Shared, alive: Arc<AtomicBool>, ui: Ui) {
 
 #[component]
 pub fn PracticePage() -> impl IntoView {
+    let lang = use_lang();
     let live = expect_context::<LiveCtx>();
     let params = use_params_map();
     let attempt = RwSignal::new(0u32);
@@ -987,9 +997,9 @@ pub fn PracticePage() -> impl IntoView {
     });
 
     view! {
-        <Suspense fallback=|| view! {
+        <Suspense fallback=move || view! {
             <header class="bar slim"><h1>"KaliTune"</h1></header>
-            <main class="wrap state"><p>"Memuat lagu…"</p></main>
+            <main class="wrap state"><p>{move || lang.get().t(Str::LoadingSong)}</p></main>
         }>
             {move || {
                 song.get().map(|(fetch_seq, res)| match res {
@@ -997,8 +1007,8 @@ pub fn PracticePage() -> impl IntoView {
                     Err(e) => view! {
                         <header class="bar slim"><h1>"KaliTune"</h1></header>
                         <main class="wrap state">
-                            {error_view(&e, attempt)}
-                            <A href="/" attr:class="btn">"Kembali"</A>
+                            {error_view(e, attempt)}
+                            <A href="/" attr:class="btn">{move || lang.get().t(Str::Back)}</A>
                         </main>
                     }.into_any(),
                 })
@@ -1030,6 +1040,7 @@ fn is_fullscreen() -> bool {
 
 #[component]
 fn PracticeView(mut song: Song, fetched_at_seq: u64) -> impl IntoView {
+    let lang = use_lang();
     song.sections.sort_by(|a, b| a.beat.total_cmp(&b.beat));
     let prefs = storage::load::<Prefs>(KEY_PREFS)
         .unwrap_or_default()
@@ -1045,6 +1056,7 @@ fn PracticeView(mut song: Song, fetched_at_seq: u64) -> impl IntoView {
         audio_msg: RwSignal::new(None),
         debug_text: RwSignal::new(String::new()),
         active_section: RwSignal::new(None),
+        lang,
     };
     let playing = ui.playing;
     let speed_pct = ui.speed_pct;
@@ -1671,7 +1683,7 @@ fn PracticeView(mut song: Song, fetched_at_seq: u64) -> impl IntoView {
         <div class="practice">
             <div class="controls" class:hidden=move || bar_hidden.get()>
                 <header class="bar slim">
-                    <A href="/" attr:class="btn small">"Kembali"</A>
+                    <A href="/" attr:class="btn small">{move || lang.get().t(Str::Back)}</A>
                     <h1>{move || title.get()}</h1>
                     <span
                         class="tag sec-now"
@@ -1680,14 +1692,14 @@ fn PracticeView(mut song: Song, fetched_at_seq: u64) -> impl IntoView {
                         {move || active_section_name().unwrap_or_default()}
                     </span>
                     <button class="btn small" prop:disabled=move || ui.calibrating.get() on:click=on_play>
-                        {move || if playing.get() { "Jeda" } else { "Main" }}
+                        {move || lang.get().t(if playing.get() { Str::Pause } else { Str::Play })}
                     </button>
-                    <button class="btn small" on:click=on_restart>"Ulang"</button>
+                    <button class="btn small" on:click=on_restart>{move || lang.get().t(Str::Restart)}</button>
                     <button class="btn small" on:click=on_mode>
-                        {move || if wait_mode.get() { "Mode: tunggu" } else { "Mode: jalan" }}
+                        {move || lang.get().t(if wait_mode.get() { Str::ModeWait } else { Str::ModeRun })}
                     </button>
                     <label class="tempo">
-                        "Tempo"
+                        {move || lang.get().t(Str::Tempo)}
                         <input
                             type="range"
                             min=SPEED_MIN.to_string()
@@ -1700,22 +1712,26 @@ fn PracticeView(mut song: Song, fetched_at_seq: u64) -> impl IntoView {
                         <output>{move || format!("{}%", speed_pct.get())}</output>
                     </label>
                     <button class="btn small" on:click=on_sound>
-                        {move || if sound.get() { "Suara: nyala" } else { "Suara: mati" }}
+                        {move || lang.get().t(if sound.get() { Str::SoundOn } else { Str::SoundOff })}
                     </button>
                     <label class="tempo" class:hidden=move || !has_audio()>
-                        "Iringan"
+                        {move || lang.get().t(Str::Backing)}
                         <select
-                            aria-label="Iringan"
+                            aria-label=move || lang.get().t(Str::Backing)
                             prop:value=move || effective_track().as_value()
                             on:change=on_track_change
                         >
-                            <option value="original" prop:disabled=move || !has_original.get()>"Asli"</option>
-                            <option value="backing" prop:disabled=move || !has_backing.get()>"Tanpa vokal"</option>
-                            <option value="off">"Mati"</option>
+                            <option value="original" prop:disabled=move || !has_original.get()>
+                                {move || lang.get().t(Str::Original)}
+                            </option>
+                            <option value="backing" prop:disabled=move || !has_backing.get()>
+                                {move || lang.get().t(Str::Instrumental)}
+                            </option>
+                            <option value="off">{move || lang.get().t(Str::Off)}</option>
                         </select>
                     </label>
                     <label class="tempo" class:hidden=move || !has_audio()>
-                        "Volume iringan"
+                        {move || lang.get().t(Str::BackingVolume)}
                         <input
                             type="range"
                             min="0"
@@ -1727,9 +1743,9 @@ fn PracticeView(mut song: Song, fetched_at_seq: u64) -> impl IntoView {
                         />
                     </label>
                     <label class="tempo" class:hidden=move || sections.with(Vec::is_empty)>
-                        "Bagian"
+                        {move || lang.get().t(Str::Section)}
                         <select
-                            aria-label="Bagian"
+                            aria-label=move || lang.get().t(Str::Section)
                             prop:disabled=move || ui.calibrating.get()
                             prop:value=move || {
                                 sections.track();
@@ -1758,37 +1774,37 @@ fn PracticeView(mut song: Song, fetched_at_seq: u64) -> impl IntoView {
                         prop:disabled=move || ui.active_section.get().is_none() || ui.calibrating.get()
                         on:click=on_section_loop
                     >
-                        "Set A/B dari bagian"
+                        {move || lang.get().t(Str::SetAbFromSection)}
                     </button>
-                    <button class="btn small" on:click=on_calibrate>"Kalibrasi"</button>
+                    <button class="btn small" on:click=on_calibrate>{move || lang.get().t(Str::Calibrate)}</button>
                     <button class="btn small" on:click=move |_| { loop_open.update(|o| *o = !*o); blur_active(); }>
-                        "Loop"
+                        {move || lang.get().t(Str::Loop)}
                     </button>
                     <button class="btn small" on:click=on_fullscreen>
-                        {move || if fullscreen.get() { "Keluar layar penuh" } else { "Layar penuh" }}
+                        {move || lang.get().t(if fullscreen.get() { Str::ExitFullScreen } else { Str::FullScreen })}
                     </button>
                     <button class="btn small" on:click=move |_| { bar_hidden.set(true); blur_active(); }>
-                        "Sembunyikan"
+                        {move || lang.get().t(Str::Hide)}
                     </button>
                 </header>
                 <div class="looprow" class:hidden=move || !loop_open.get()>
-                    <button class="btn small" on:click=on_set_a>"Set A"</button>
-                    <button class="btn small" on:click=on_set_b>"Set B"</button>
-                    <button class="btn small" on:click=on_clear_loop>"Hapus loop"</button>
+                    <button class="btn small" on:click=on_set_a>{move || lang.get().t(Str::SetA)}</button>
+                    <button class="btn small" on:click=on_set_b>{move || lang.get().t(Str::SetB)}</button>
+                    <button class="btn small" on:click=on_clear_loop>{move || lang.get().t(Str::ClearLoop)}</button>
                     <span class="markers">{marker_text}</span>
                     <label class="tempo">
-                        "Tempo naik tiap putaran"
+                        {move || lang.get().t(Str::SpeedUpEachLoop)}
                         <select prop:value=move || ramp_sel.get().to_string() on:change=on_ramp>
-                            <option value="0">"Mati"</option>
+                            <option value="0">{move || lang.get().t(Str::Off)}</option>
                             <option value="5">"+5%"</option>
                             <option value="10">"+10%"</option>
                         </select>
                     </label>
                     <label class="tempo latency">
-                        "Latensi iringan"
+                        {move || lang.get().t(Str::BackingLatency)}
                         <input
                             type="range"
-                            aria-label="Latensi iringan"
+                            aria-label=move || lang.get().t(Str::BackingLatency)
                             min=LATENCY_MIN.to_string()
                             max=LATENCY_MAX.to_string()
                             step=LATENCY_STEP.to_string()
@@ -1798,7 +1814,8 @@ fn PracticeView(mut song: Song, fetched_at_seq: u64) -> impl IntoView {
                         />
                         <output>{latency_text}</output>
                     </label>
-                    <span class="hint">"Naikkan kalau suara terdengar terlambat (speaker Bluetooth)"</span>
+                    <span class="hint">{move || lang.get().t(Str::LatencyHint)}</span>
+                    <LangPicker compact=true/>
                 </div>
             </div>
             <div class="progress" class:off=move || ui.calibrating.get() on:pointerdown=on_seek>
@@ -1824,7 +1841,11 @@ fn PracticeView(mut song: Song, fetched_at_seq: u64) -> impl IntoView {
                     song_keys=song_keys
                 />
                 <div class="notice" class:hidden=move || ui.audio_msg.get().is_none()>
-                    {move || ui.audio_msg.get().unwrap_or("")}
+                    {move || match ui.audio_msg.get() {
+                        Some(AudioNotice::LoadFailed) => lang.get().t(Str::AudioLoadFailed),
+                        Some(AudioNotice::Blocked) => lang.get().t(Str::AudioBlockedTap),
+                        None => "",
+                    }}
                 </div>
                 <div class="debugbox" class:hidden=!debug>{move || ui.debug_text.get()}</div>
                 <button
@@ -1832,7 +1853,7 @@ fn PracticeView(mut song: Song, fetched_at_seq: u64) -> impl IntoView {
                     class:hidden=move || !bar_hidden.get()
                     on:click=move |_| { bar_hidden.set(false); blur_active(); }
                 >
-                    "Tampilkan"
+                    {move || lang.get().t(Str::Show)}
                 </button>
             </div>
         </div>
