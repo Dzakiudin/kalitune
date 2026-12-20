@@ -11,13 +11,13 @@ use kalitune_server::{app_with_port, net};
 #[command(
     name = "kalitune",
     version,
-    about = "KaliTune: latihan kalimba di HP lewat Wi-Fi lokal"
+    about = "KaliTune: practice kalimba on your phone over local Wi-Fi"
 )]
 struct Cli {
-    /// Port server
+    /// Server port
     #[arg(long, default_value_t = 8080)]
     port: u16,
-    /// Folder perpustakaan lagu
+    /// Song library folder
     #[arg(long)]
     library: Option<PathBuf>,
 }
@@ -41,7 +41,7 @@ async fn main() -> ExitCode {
     let lib = match Library::open(dir.clone()) {
         Ok(l) => Arc::new(l.with_ffmpeg(ffmpeg)),
         Err(e) => {
-            eprintln!("Gagal membuka perpustakaan {}: {e}", dir.display());
+            eprintln!("Failed to open library {}: {e}", dir.display());
             return ExitCode::FAILURE;
         }
     };
@@ -50,14 +50,14 @@ async fn main() -> ExitCode {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
             eprintln!(
-                "Port {} sudah dipakai, coba --port {}",
+                "Port {} is already in use, try --port {}",
                 cli.port,
                 cli.port.saturating_add(1)
             );
             return ExitCode::FAILURE;
         }
         Err(e) => {
-            eprintln!("Gagal membuka port {}: {e}", cli.port);
+            eprintln!("Failed to bind port {}: {e}", cli.port);
             return ExitCode::FAILURE;
         }
     };
@@ -73,10 +73,10 @@ async fn main() -> ExitCode {
         println!("{u}");
     }
     println!("{}", net::qr_terminal(&main_url));
-    println!("Perpustakaan: {}", dir.display());
+    println!("Library: {}", dir.display());
 
     if let Err(e) = axum::serve(listener, app_with_port(lib, cli.port)).await {
-        eprintln!("Server berhenti: {e}");
+        eprintln!("Server stopped: {e}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

@@ -23,7 +23,7 @@ pub enum PitchError {
 impl fmt::Display for PitchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PitchError::NoFfmpeg => write!(f, "ffmpeg tidak ditemukan"),
+            PitchError::NoFfmpeg => write!(f, "ffmpeg not found"),
             PitchError::Failed(msg) => write!(f, "{msg}"),
         }
     }
@@ -70,7 +70,7 @@ fn render_with_timeout(
     timeout: Duration,
 ) -> Result<(), PitchError> {
     if !(-12..=12).contains(&semitones) {
-        return Err(PitchError::Failed("semitones harus -12..12".into()));
+        return Err(PitchError::Failed("semitones must be -12..12".into()));
     }
     let ratio = 2.0_f64.powf(f64::from(semitones) / 12.0);
     let filter = format!("rubberband=pitch={ratio:.8}");
@@ -123,7 +123,7 @@ fn render_with_timeout(
                         let _ = h.join();
                     }
                     let _ = fs::remove_file(&tmp);
-                    return Err(PitchError::Failed("ffmpeg terlalu lama".into()));
+                    return Err(PitchError::Failed("ffmpeg timed out".into()));
                 }
                 std::thread::sleep(POLL_INTERVAL.min(deadline - now));
             }
@@ -151,7 +151,7 @@ fn render_with_timeout(
 
     if let Err(e) = fs::rename(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
-        return Err(PitchError::Failed(format!("gagal menyimpan cache: {e}")));
+        return Err(PitchError::Failed(format!("failed to save cache: {e}")));
     }
     Ok(())
 }
@@ -164,8 +164,8 @@ fn short_stderr(stderr: &str, code: Option<i32>) -> String {
         .unwrap_or("");
     if line.is_empty() {
         match code {
-            Some(c) => format!("ffmpeg gagal (kode {c})"),
-            None => "ffmpeg berhenti tidak normal".into(),
+            Some(c) => format!("ffmpeg failed (code {c})"),
+            None => "ffmpeg exited abnormally".into(),
         }
     } else if line.chars().count() > 200 {
         let truncated: String = line.chars().take(200).collect();
@@ -247,7 +247,7 @@ mod tests {
 
         let err = render_with_timeout(&fake_ffmpeg, &src, &dst, 1, Duration::from_millis(150))
             .unwrap_err();
-        assert_eq!(err, PitchError::Failed("ffmpeg terlalu lama".into()));
+        assert_eq!(err, PitchError::Failed("ffmpeg timed out".into()));
         assert!(!dst.exists());
     }
 }

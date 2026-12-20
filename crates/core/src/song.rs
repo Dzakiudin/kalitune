@@ -72,15 +72,17 @@ pub struct Song {
 pub enum SongError {
     Json(String),
     UnsupportedFormat(u32),
-    Invalid(&'static str),
+    BpmOutOfRange,
+    UnsupportedKeys,
 }
 
 impl fmt::Display for SongError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SongError::Json(e) => write!(f, "JSON tidak valid: {e}"),
-            SongError::UnsupportedFormat(v) => write!(f, "format song.json {v} tidak didukung"),
-            SongError::Invalid(why) => write!(f, "lagu tidak valid: {why}"),
+            SongError::Json(e) => write!(f, "invalid JSON: {e}"),
+            SongError::UnsupportedFormat(v) => write!(f, "unsupported song.json format {v}"),
+            SongError::BpmOutOfRange => write!(f, "invalid song: bpm must be 20-300"),
+            SongError::UnsupportedKeys => write!(f, "invalid song: keys must be 10 or 17"),
         }
     }
 }
@@ -110,17 +112,17 @@ impl Song {
             return Err(SongError::UnsupportedFormat(song.format));
         }
         if !(song.bpm >= 20.0 && song.bpm <= 300.0) {
-            return Err(SongError::Invalid("bpm harus 20-300"));
+            return Err(SongError::BpmOutOfRange);
         }
         if song.keys != 10 && song.keys != 17 {
-            return Err(SongError::Invalid("keys harus 10 atau 17"));
+            return Err(SongError::UnsupportedKeys);
         }
         song.sort_notes();
         Ok(song)
     }
 
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).expect("Song selalu bisa diserialisasi")
+        serde_json::to_string_pretty(self).expect("Song is always serializable")
     }
 
     /// Urut berdasarkan `beat`, lalu `pitch`.
@@ -199,15 +201,15 @@ mod tests {
     #[test]
     fn rejects_bad_values() {
         let bad_bpm = Song::new("x", "X", 0.0, 17);
-        assert!(matches!(
+        assert_eq!(
             Song::from_json(&bad_bpm.to_json()),
-            Err(SongError::Invalid(_))
-        ));
+            Err(SongError::BpmOutOfRange)
+        );
         let bad_keys = Song::new("x", "X", 100.0, 12);
-        assert!(matches!(
+        assert_eq!(
             Song::from_json(&bad_keys.to_json()),
-            Err(SongError::Invalid(_))
-        ));
+            Err(SongError::UnsupportedKeys)
+        );
     }
 
     #[test]

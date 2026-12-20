@@ -296,12 +296,14 @@ async fn legacy_file_name_still_served() {
 #[tokio::test]
 async fn audio_wrong_type() {
     let (_d, app) = setup();
-    let (st, _) = send(
+    let (st, body) = send(
         &app,
         upload("/api/songs/twinkle/audio/backing", "text/plain", 10),
     )
     .await;
     assert_eq!(st, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "content_type_audio");
     let (st, _) = send(
         &app,
         upload("/api/songs/twinkle/audio/bogus", "audio/mpeg", 10),
@@ -373,7 +375,8 @@ async fn api_not_swallowed() {
     assert!(!ct.starts_with("text/html"));
     let body = res.into_body().collect().await.unwrap().to_bytes();
     let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["error"], "tidak ditemukan");
+    assert_eq!(v["error"], "not found");
+    assert_eq!(v["code"], "not_found");
 }
 
 #[tokio::test]
@@ -387,7 +390,9 @@ async fn json_routes_require_json_content_type() {
             .unwrap();
         let (st, b) = send(&app, req).await;
         assert_eq!(st, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        assert!(serde_json::from_slice::<Value>(&b).unwrap()["error"].is_string());
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert!(v["error"].is_string());
+        assert_eq!(v["code"], "content_type_json");
     }
     let req = Request::post("/api/songs").body(Body::from(body)).unwrap();
     assert_eq!(send(&app, req).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -420,7 +425,9 @@ async fn foreign_host_is_rejected() {
             .unwrap();
         let (st, b) = send(&app, req).await;
         assert_eq!(st, StatusCode::MISDIRECTED_REQUEST);
-        assert!(serde_json::from_slice::<Value>(&b).unwrap()["error"].is_string());
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert!(v["error"].is_string());
+        assert_eq!(v["code"], "host_not_allowed");
     }
     for host in [
         "127.0.0.1:8080",
@@ -498,10 +505,8 @@ async fn put_with_stale_rev_conflicts() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        v["error"],
-        "Lagu sudah diubah di tempat lain. Muat ulang dulu."
-    );
+    assert_eq!(v["code"], "conflict");
+    assert_eq!(v["error"], "Song was modified elsewhere. Reload first.");
 }
 
 #[tokio::test]
@@ -573,7 +578,8 @@ async fn put_rejects_out_of_range_semitones() {
         .await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "semitones={bad}");
         let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["error"], "semitones harus -12..12");
+        assert_eq!(v["code"], "bad_semitones");
+        assert_eq!(v["error"], "semitones must be -12..12");
     }
 }
 
@@ -645,8 +651,9 @@ async fn pitch_shift_without_ffmpeg_is_422_and_keeps_song() {
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "pitch_shift_failed");
     let err = v["error"].as_str().unwrap();
-    assert_eq!(err, "Nada audio tidak bisa digeser: ffmpeg tidak ditemukan");
+    assert_eq!(err, "Audio pitch shift failed: ffmpeg not found");
 
     let (st, body) = send(&app, get("/api/songs/twinkle")).await;
     assert_eq!(st, StatusCode::OK);
@@ -793,7 +800,8 @@ async fn oversize_upload_is_json_413() {
     .await;
     assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
     let v: Value = serde_json::from_slice(&body).expect("413 body must be JSON");
-    assert_eq!(v["error"], "File terlalu besar (maks 50 MB)");
+    assert_eq!(v["code"], "too_large");
+    assert_eq!(v["error"], "File too large (max 50 MB)");
 }
 
 #[tokio::test]
@@ -1055,10 +1063,8 @@ async fn audio_upload_and_delete_rev_check() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        v["error"],
-        "Lagu sudah diubah di tempat lain. Muat ulang dulu."
-    );
+    assert_eq!(v["code"], "conflict");
+    assert_eq!(v["error"], "Song was modified elsewhere. Reload first.");
     let (_, body) = send(&app, get("/api/songs/twinkle")).await;
     let check: Song = serde_json::from_slice(&body).unwrap();
     assert_eq!(check.rev, 1);
@@ -1094,10 +1100,8 @@ async fn audio_upload_and_delete_rev_check() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        v["error"],
-        "Lagu sudah diubah di tempat lain. Muat ulang dulu."
-    );
+    assert_eq!(v["code"], "conflict");
+    assert_eq!(v["error"], "Song was modified elsewhere. Reload first.");
     assert!(root.join("twinkle").join(&uploaded_file).is_file());
     let (_, body) = send(&app, get("/api/songs/twinkle")).await;
     let still_there: Song = serde_json::from_slice(&body).unwrap();
@@ -1117,4 +1121,45 @@ async fn audio_upload_and_delete_rev_check() {
     assert_eq!(deleted.rev, 3);
     assert!(deleted.audio.is_empty());
     assert!(!root.join("twinkle").join(&uploaded_file).exists());
+}
+
+#[tokio::test]
+async fn error_codes_on_not_found_bad_id_empty_title_and_bad_rev() {
+    let (_d, app) = setup();
+
+    let (st, body) = send(&app, get("/api/songs/does-not-exist")).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "not_found");
+
+    let (st, body) = send(&app, get("/api/songs/BAD_ID")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "bad_id");
+
+    let (st, body) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/songs",
+            &json!({"title": "   ", "tab": "1 2 3", "bpm": 100, "keys": 17}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "empty_title");
+
+    let (st, body) = send(
+        &app,
+        upload(
+            "/api/songs/twinkle/audio/backing?rev=notanumber",
+            "audio/wav",
+            16,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "bad_rev");
 }

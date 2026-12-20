@@ -23,20 +23,47 @@ pub enum LibError {
     BadId,
     NotFound,
     Conflict,
+    EmptyTitle,
+    EmptyTab,
+    BadSemitones,
+    BadAudioExt,
+    BadAudioFile,
     Invalid(String),
     Io(String),
+}
+
+impl LibError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            LibError::BadId => "bad_id",
+            LibError::NotFound => "not_found",
+            LibError::Conflict => "conflict",
+            LibError::EmptyTitle => "empty_title",
+            LibError::EmptyTab => "empty_tab",
+            LibError::BadSemitones => "bad_semitones",
+            LibError::BadAudioExt => "bad_audio_ext",
+            LibError::BadAudioFile => "bad_audio_file",
+            LibError::Invalid(_) => "invalid",
+            LibError::Io(_) => "io",
+        }
+    }
 }
 
 impl fmt::Display for LibError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LibError::BadId => write!(f, "id lagu tidak valid"),
-            LibError::NotFound => write!(f, "tidak ditemukan"),
+            LibError::BadId => write!(f, "invalid song ID"),
+            LibError::NotFound => write!(f, "not found"),
             LibError::Conflict => {
-                write!(f, "Lagu sudah diubah di tempat lain. Muat ulang dulu.")
+                write!(f, "Song was modified elsewhere. Reload first.")
             }
+            LibError::EmptyTitle => write!(f, "title cannot be empty"),
+            LibError::EmptyTab => write!(f, "tab contains no playable notes"),
+            LibError::BadSemitones => write!(f, "semitones must be -12..12"),
+            LibError::BadAudioExt => write!(f, "unsupported audio extension"),
+            LibError::BadAudioFile => write!(f, "invalid audio file name"),
             LibError::Invalid(why) => write!(f, "{why}"),
-            LibError::Io(e) => write!(f, "kesalahan disk: {e}"),
+            LibError::Io(e) => write!(f, "disk error: {e}"),
         }
     }
 }
@@ -156,36 +183,36 @@ fn validate(song: &Song) -> Result<(), LibError> {
         return Err(LibError::BadId);
     }
     if song.format != kalitune_core::FORMAT {
-        return bad("format harus 1");
+        return bad("format must be 1");
     }
     if !(song.bpm >= 20.0 && song.bpm <= 300.0) {
-        return bad("bpm harus 20-300");
+        return bad("bpm must be 20-300");
     }
     if song.keys != 10 && song.keys != 17 {
-        return bad("keys harus 10 atau 17");
+        return bad("keys must be 10 or 17");
     }
     if !song.offset_sec.is_finite() {
-        return bad("offset_sec harus bilangan terhingga");
+        return bad("offset_sec must be finite");
     }
     for n in &song.notes {
         if !n.beat.is_finite() || n.beat < 0.0 {
-            return bad("beat not harus terhingga dan >= 0");
+            return bad("note beat must be finite and >= 0");
         }
         if !n.dur.is_finite() || n.dur <= 0.0 {
-            return bad("dur not harus terhingga dan > 0");
+            return bad("note dur must be finite and > 0");
         }
     }
     for s in &song.sections {
         if !s.beat.is_finite() || s.beat < 0.0 {
-            return bad("beat bagian harus terhingga dan >= 0");
+            return bad("section beat must be finite and >= 0");
         }
     }
     for t in &song.audio {
         if !valid_audio_file(t.kind, &t.file) {
-            return bad("nama file audio tidak valid");
+            return Err(LibError::BadAudioFile);
         }
         if !(-12..=12).contains(&t.semitones) {
-            return bad("semitones harus -12..12");
+            return Err(LibError::BadSemitones);
         }
     }
     Ok(())
@@ -286,7 +313,7 @@ impl Library {
             Ok(e) => e,
             Err(e) => {
                 eprintln!(
-                    "perpustakaan: gagal membaca folder '{}': {e}",
+                    "library: failed to read folder '{}': {e}",
                     self.root.display()
                 );
                 return Vec::new();
@@ -298,7 +325,7 @@ impl Library {
                 Ok(e) => e,
                 Err(e) => {
                     eprintln!(
-                        "perpustakaan: gagal membaca entri di '{}': {e}",
+                        "library: failed to read entry in '{}': {e}",
                         self.root.display()
                     );
                     continue;
@@ -310,7 +337,7 @@ impl Library {
             let name = entry.file_name().to_string_lossy().into_owned();
             match self.get(&name) {
                 Ok(song) => out.push(SongSummary::from(&song)),
-                Err(e) => eprintln!("perpustakaan: melewati folder '{name}': {e}"),
+                Err(e) => eprintln!("library: skipping folder '{name}': {e}"),
             }
         }
         out.sort_by_key(|s| s.title.to_lowercase());
@@ -322,7 +349,7 @@ impl Library {
         let song = Song::from_json(&text).map_err(|e| LibError::Invalid(e.to_string()))?;
         if song.id != id {
             return Err(LibError::Invalid(
-                "id di song.json tidak cocok dengan folder".into(),
+                "song.json id does not match folder".into(),
             ));
         }
         Ok(song)
@@ -338,7 +365,7 @@ impl Library {
     pub fn prepare_put(&self, mut incoming: Song) -> Result<PreparedPut, LibError> {
         for t in &incoming.audio {
             if !(-12..=12).contains(&t.semitones) {
-                return Err(LibError::Invalid("semitones harus -12..12".into()));
+                return Err(LibError::BadSemitones);
             }
         }
         let stored = self.get(&incoming.id)?;
@@ -431,13 +458,11 @@ impl Library {
     ) -> Result<Song, LibError> {
         let title = title.trim();
         if title.is_empty() {
-            return Err(LibError::Invalid("judul tidak boleh kosong".into()));
+            return Err(LibError::EmptyTitle);
         }
         let parsed = parse_tab(tab, keys);
         if parsed.notes.is_empty() {
-            return Err(LibError::Invalid(
-                "tab tidak berisi not yang bisa dimainkan".into(),
-            ));
+            return Err(LibError::EmptyTab);
         }
         let mut song = Song::new("lagu", title, bpm, keys);
         song.notes = parsed.notes;
@@ -487,7 +512,7 @@ impl Library {
         expected_rev: Option<u64>,
     ) -> Result<Song, LibError> {
         if !AUDIO_EXTS.contains(&ext) {
-            return Err(LibError::Invalid("ekstensi audio tidak didukung".into()));
+            return Err(LibError::BadAudioExt);
         }
         let dir = self.dir(id)?;
         let _guard = self.lock();
@@ -559,7 +584,7 @@ impl Library {
             .find(|t| t.kind == kind)
             .ok_or(LibError::NotFound)?;
         if !valid_audio_file(kind, &track.file) {
-            return Err(LibError::Invalid("nama file audio tidak valid".into()));
+            return Err(LibError::BadAudioFile);
         }
         let file = if track.semitones != 0 {
             crate::pitch::shifted_name(kind, track.semitones)

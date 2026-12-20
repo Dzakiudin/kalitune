@@ -11,7 +11,7 @@ use rust_embed::RustEmbed;
 #[folder = "$CARGO_MANIFEST_DIR/../web/dist/"]
 struct Dist;
 
-const PLACEHOLDER: &str = "<!doctype html><html lang=\"id\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>KaliTune</title><body><p>Tampilan web belum dibangun, jalankan scripts/build.ps1</p></body></html>";
+const PLACEHOLDER: &str = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>KaliTune</title><body><p>Web UI not built yet, run scripts/build.ps1</p></body></html>";
 
 fn file_response(path: &str) -> Option<Response> {
     let file = Dist::get(path)?;
@@ -57,7 +57,7 @@ pub async fn fallback(method: Method, uri: Uri) -> Response {
     if path == "/api" || path.starts_with("/api/") {
         return (
             StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({ "error": "tidak ditemukan" })),
+            axum::Json(serde_json::json!({ "error": "not found", "code": "not_found" })),
         )
             .into_response();
     }

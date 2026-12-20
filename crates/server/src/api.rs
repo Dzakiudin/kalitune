@@ -72,9 +72,10 @@ async fn host_guard(req: Request, next: axum::middleware::Next) -> Response {
     if ok {
         next.run(req).await
     } else {
-        ApiError(
+        ApiError::new(
             StatusCode::MISDIRECTED_REQUEST,
-            "Host tidak diizinkan".into(),
+            "host_not_allowed",
+            "Host not allowed",
         )
         .into_response()
     }
@@ -114,9 +115,10 @@ fn require_json(headers: &HeaderMap) -> ApiResult<()> {
     if ok {
         Ok(())
     } else {
-        Err(ApiError(
+        Err(ApiError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Content-Type harus application/json".into(),
+            "content_type_json",
+            "Content-Type must be application/json",
         ))
     }
 }
@@ -130,7 +132,21 @@ async fn info(port: u16) -> Json<serde_json::Value> {
     Json(json!({ "urls": urls, "qr_svg": crate::net::qr_svg(&main) }))
 }
 
-struct ApiError(StatusCode, String);
+struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        ApiError {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+}
 
 impl From<LibError> for ApiError {
     fn from(e: LibError) -> Self {
@@ -138,16 +154,26 @@ impl From<LibError> for ApiError {
             LibError::BadId => StatusCode::BAD_REQUEST,
             LibError::NotFound => StatusCode::NOT_FOUND,
             LibError::Conflict => StatusCode::CONFLICT,
-            LibError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            LibError::EmptyTitle
+            | LibError::EmptyTab
+            | LibError::BadSemitones
+            | LibError::BadAudioExt
+            | LibError::BadAudioFile
+            | LibError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
             LibError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        ApiError(status, e.to_string())
+        let code = e.code();
+        ApiError::new(status, code, e.to_string())
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({ "error": self.1 }))).into_response()
+        (
+            self.status,
+            Json(json!({ "error": self.message, "code": self.code })),
+        )
+            .into_response()
     }
 }
 
@@ -176,18 +202,20 @@ fn parse_kind(kind: &str) -> ApiResult<AudioKind> {
     match kind {
         "original" => Ok(AudioKind::Original),
         "backing" => Ok(AudioKind::Backing),
-        _ => Err(ApiError(
+        _ => Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "jenis audio harus original atau backing".into(),
+            "invalid",
+            "Audio kind must be original or backing",
         )),
     }
 }
 
 fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> ApiResult<T> {
     serde_json::from_slice(bytes).map_err(|e| {
-        ApiError(
+        ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("JSON tidak valid: {e}"),
+            "invalid",
+            format!("Invalid JSON: {e}"),
         )
     })
 }
@@ -263,9 +291,10 @@ async fn put_song(
     check_id(&id)?;
     let song: Song = parse_json(&body)?;
     if song.id != id {
-        return Err(ApiError(
+        return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "id di body harus sama dengan id di URL".into(),
+            "bad_id",
+            "Body id must match URL id",
         ));
     }
     let prepared = run(Arc::clone(&state.lib), move |l| l.prepare_put(song)).await?;
@@ -291,9 +320,10 @@ async fn put_song(
         .await
         .map_err(|e| ApiError::from(LibError::Io(e.to_string())))?
         .map_err(|e| {
-            ApiError(
+            ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                format!("Nada audio tidak bisa digeser: {e}"),
+                "pitch_shift_failed",
+                format!("Audio pitch shift failed: {e}"),
             )
         })?
     };
@@ -340,9 +370,10 @@ struct RevQuery {
 
 fn parse_rev(query: Result<Query<RevQuery>, QueryRejection>) -> ApiResult<Option<u64>> {
     query.map(|Query(q)| q.rev).map_err(|rej| {
-        ApiError(
+        ApiError::new(
             StatusCode::BAD_REQUEST,
-            format!("parameter rev tidak valid: {rej}"),
+            "bad_rev",
+            format!("Invalid rev parameter: {rej}"),
         )
     })
 }
@@ -357,12 +388,13 @@ async fn upload_audio(
     let expected_rev = parse_rev(query)?;
     let body = body.map_err(|rej| {
         if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            ApiError(
+            ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "File terlalu besar (maks 50 MB)".into(),
+                "too_large",
+                "File too large (max 50 MB)",
             )
         } else {
-            ApiError(rej.status(), rej.body_text())
+            ApiError::new(rej.status(), "invalid", rej.body_text())
         }
     })?;
     check_id(&id)?;
@@ -372,9 +404,10 @@ async fn upload_audio(
         .and_then(|v| v.to_str().ok())
         .and_then(ext_for)
         .ok_or_else(|| {
-            ApiError(
+            ApiError::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Content-Type harus audio/mpeg, audio/mp4, audio/wav, atau audio/ogg".into(),
+                "content_type_audio",
+                "Content-Type must be audio/mpeg, audio/mp4, audio/wav, or audio/ogg",
             )
         })?;
     let song = run(state.lib, move |l| {

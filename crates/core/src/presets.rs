@@ -30,7 +30,7 @@ const PRESETS: [(&str, &str, f64, &str); 5] = [
     ),
     (
         "latihan-akor",
-        "Latihan akor",
+        "Chord practice",
         70.0,
         "(1 3 5):2 (4 6 1°):2 (5 7 2°):2 (1 3 5 1°):2 | (6 1° 3°):2 (4 6 1°):2 (5 7 2°):2 (1 3 5 1°):4",
     ),
