@@ -129,10 +129,19 @@ pub async fn delete_song(id: &str) -> Result<(), ApiError> {
     send_empty("DELETE", &url, Request::delete(&url).build()).await
 }
 
+fn audio_url_with_rev(id: &str, kind: AudioKind, rev: Option<u64>) -> String {
+    let base = audio_url(id, kind);
+    match rev {
+        Some(r) => format!("{base}?rev={r}"),
+        None => base,
+    }
+}
+
 pub async fn upload_audio(
     id: &str,
     kind: AudioKind,
     file: web_sys::File,
+    rev: Option<u64>,
 ) -> Result<Song, ApiError> {
     let mime = match validate_audio_file(&file.name(), &file.type_(), safe_file_size(file.size())) {
         Ok(m) => m,
@@ -141,7 +150,7 @@ pub async fn upload_audio(
             return Err(ApiError::Status(status, msg.to_string()));
         }
     };
-    let url = audio_url(id, kind);
+    let url = audio_url_with_rev(id, kind, rev);
     send_json(
         "POST",
         &url,
@@ -150,9 +159,8 @@ pub async fn upload_audio(
     .await
 }
 
-#[allow(dead_code)] // dipakai editor (Task 7)
-pub async fn delete_audio(id: &str, kind: AudioKind) -> Result<Song, ApiError> {
-    let url = audio_url(id, kind);
+pub async fn delete_audio(id: &str, kind: AudioKind, rev: Option<u64>) -> Result<Song, ApiError> {
+    let url = audio_url_with_rev(id, kind, rev);
     send_json("DELETE", &url, Request::delete(&url).build()).await
 }
 

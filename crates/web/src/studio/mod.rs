@@ -339,6 +339,49 @@ pub fn merge_server_audio(
     }
 }
 
+/// Gabungkan daftar audio hasil simpan server dengan perubahan `semitones` lokal yang terjadi
+/// selama permintaan `PUT` masih berlangsung. Untuk setiap trek:
+/// `semitones = (saved.semitones + (local.semitones - sent.semitones)).clamp(-12, 12)`.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn merge_saved_audio(
+    saved_audio: &[AudioTrack],
+    sent_audio: &[AudioTrack],
+    local_audio: &[AudioTrack],
+) -> Vec<AudioTrack> {
+    saved_audio
+        .iter()
+        .map(|st| {
+            let local_semi = local_audio
+                .iter()
+                .find(|lt| lt.kind == st.kind)
+                .map(|lt| lt.semitones);
+            let sent_semi = sent_audio
+                .iter()
+                .find(|t| t.kind == st.kind)
+                .map(|t| t.semitones);
+            let delta = match (local_semi, sent_semi) {
+                (Some(l), Some(s)) => i32::from(l) - i32::from(s),
+                _ => 0,
+            };
+            let semitones = (i32::from(st.semitones) + delta).clamp(-12, 12) as i8;
+            AudioTrack {
+                kind: st.kind,
+                file: st.file.clone(),
+                semitones,
+            }
+        })
+        .collect()
+}
+
+/// Apakah galat API menandakan pergeseran nada audio gagal di server (HTTP 422).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn is_pitch_shift_error(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::Status(422, msg) if msg.starts_with("Nada audio tidak bisa digeser")
+    )
+}
+
 /// Pesan galat ramah pengguna di Studio; menampilkan pesan `{"error"}` dari server bila ada.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub fn studio_error_message(e: &ApiError) -> String {
@@ -698,7 +741,7 @@ mod ui {
             uploading.set(true);
             upload_err.set(None);
             spawn_local(async move {
-                match api::upload_audio(&pending.song_id, kind, pending.file).await {
+                match api::upload_audio(&pending.song_id, kind, pending.file, None).await {
                     Ok(_) => {
                         uploading.set(false);
                         pending_upload.set(None);
@@ -1443,5 +1486,55 @@ mod tests {
                 mk_track(AudioKind::Backing, "backing.wav", 0),
             ]
         );
+    }
+
+    #[test]
+    fn merge_saved_audio_preserves_in_flight_delta_and_clamps() {
+        let saved = [
+            mk_track(AudioKind::Backing, "backing.a1b2c3d4.wav", 2),
+            mk_track(AudioKind::Original, "original.11223344.mp3", 11),
+        ];
+        let sent = [
+            mk_track(AudioKind::Backing, "backing.a1b2c3d4.wav", 2),
+            mk_track(AudioKind::Original, "original.11223344.mp3", 11),
+        ];
+        // Selama PUT berjalan, pengguna sempat melakukan +3 pada kedua trek.
+        let local = [
+            mk_track(AudioKind::Backing, "backing.a1b2c3d4.wav", 5),
+            mk_track(AudioKind::Original, "original.11223344.mp3", 12),
+        ];
+        assert_eq!(
+            merge_saved_audio(&saved, &sent, &local),
+            vec![
+                mk_track(AudioKind::Backing, "backing.a1b2c3d4.wav", 5),
+                mk_track(AudioKind::Original, "original.11223344.mp3", 12),
+            ]
+        );
+
+        // Delta negatif menjepit ke -12 dan tidak kehilangan selisih lokal.
+        let saved_neg = [mk_track(AudioKind::Backing, "backing.wav", -10)];
+        let sent_neg = [mk_track(AudioKind::Backing, "backing.wav", -5)];
+        let local_neg = [mk_track(AudioKind::Backing, "backing.wav", -9)];
+        assert_eq!(
+            merge_saved_audio(&saved_neg, &sent_neg, &local_neg),
+            vec![mk_track(AudioKind::Backing, "backing.wav", -12)]
+        );
+    }
+
+    #[test]
+    fn is_pitch_shift_error_matches_only_422_pitch_prefix() {
+        assert!(is_pitch_shift_error(&ApiError::Status(
+            422,
+            "Nada audio tidak bisa digeser: ffmpeg tidak ditemukan".into()
+        )));
+        assert!(!is_pitch_shift_error(&ApiError::Status(
+            422,
+            "semitones harus -12..12".into()
+        )));
+        assert!(!is_pitch_shift_error(&ApiError::Status(
+            500,
+            "Nada audio tidak bisa digeser: lain".into()
+        )));
+        assert!(!is_pitch_shift_error(&ApiError::Network("offline".into())));
     }
 }

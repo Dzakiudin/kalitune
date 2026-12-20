@@ -74,7 +74,9 @@ membuat dan mengedit lagu, memasang audio iringan, dan mengirimnya langsung ke H
      diberi penanda titik oranye (jumlahnya ditampilkan). Bila lagu memiliki iringan,
      rentang geser nada audio −12..+12 semitone dan diterapkan saat **Simpan** —
      membutuhkan `ffmpeg` dengan filter `rubberband` di `PATH`, atau atur variabel
-     lingkungan `KALITUNE_FFMPEG` ke path `ffmpeg`.
+     lingkungan `KALITUNE_FFMPEG` ke path `ffmpeg`. Tanpa `ffmpeg`, Anda tetap bisa
+     menyimpan not yang ditransposisi lewat tombol **Simpan tanpa menggeser iringan**
+     (iringan tetap di nada lama).
    - **Kuantisasi**: pilih grid (`1`..`1/16`, bawaan `1/8`) lalu klik **Rapikan ke grid**.
    - **Tab angka**: **Ekspor tab** (salin teks atau unduh `.txt`) dan **Impor tab**
      (**Ganti semua not** atau **Tambahkan di playhead**).

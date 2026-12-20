@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
-use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::rejection::{BytesRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -333,12 +333,28 @@ fn ext_for(content_type: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Deserialize)]
+struct RevQuery {
+    rev: Option<u64>,
+}
+
+fn parse_rev(query: Result<Query<RevQuery>, QueryRejection>) -> ApiResult<Option<u64>> {
+    query.map(|Query(q)| q.rev).map_err(|rej| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("parameter rev tidak valid: {rej}"),
+        )
+    })
+}
+
 async fn upload_audio(
     State(state): State<AppState>,
     Path((id, kind)): Path<(String, String)>,
+    query: Result<Query<RevQuery>, QueryRejection>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Response> {
+    let expected_rev = parse_rev(query)?;
     let body = body.map_err(|rej| {
         if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
             ApiError(
@@ -361,7 +377,10 @@ async fn upload_audio(
                 "Content-Type harus audio/mpeg, audio/mp4, audio/wav, atau audio/ogg".into(),
             )
         })?;
-    let song = run(state.lib, move |l| l.save_audio(&id, kind, ext, &body)).await?;
+    let song = run(state.lib, move |l| {
+        l.save_audio(&id, kind, ext, &body, expected_rev)
+    })
+    .await?;
     state.events.send(Event::Changed {
         id: song.id.clone(),
         rev: song.rev,
@@ -372,10 +391,12 @@ async fn upload_audio(
 async fn delete_audio(
     State(state): State<AppState>,
     Path((id, kind)): Path<(String, String)>,
+    query: Result<Query<RevQuery>, QueryRejection>,
 ) -> ApiResult<Response> {
+    let expected_rev = parse_rev(query)?;
     check_id(&id)?;
     let kind = parse_kind(&kind)?;
-    let song = run(state.lib, move |l| l.delete_audio(&id, kind)).await?;
+    let song = run(state.lib, move |l| l.delete_audio(&id, kind, expected_rev)).await?;
     state.events.send(Event::Changed {
         id: song.id.clone(),
         rev: song.rev,

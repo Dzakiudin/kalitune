@@ -24,9 +24,9 @@ use web_sys::{
 };
 
 use super::{
-    MSG_EMPTY_TAB, WindowListener, audio_kind_label, draw, format_bpm,
+    MSG_EMPTY_TAB, WindowListener, audio_kind_label, draw, format_bpm, is_pitch_shift_error,
     keys::{EdKey, editor_key, ignores_editor_key_target},
-    merge_server_audio,
+    merge_saved_audio, merge_server_audio,
     playback::{
         PlaybackRt, TrackChoice, default_track_choice, follow_playhead_beat0, resolve_track,
         start_beat_for_play,
@@ -68,6 +68,7 @@ pub(super) enum EditorBanner {
     Ok(String),
     Err(String),
     Conflict,
+    PitchFailed(String),
 }
 
 /// Status seretan pointer yang sedang berlangsung di kanvas.
@@ -1038,14 +1039,18 @@ async fn save_song_now(
                     } else {
                         let mut cur = rt.doc.song.clone();
                         cur.rev = saved.rev;
-                        cur.audio = saved.audio.clone();
+                        cur.audio =
+                            merge_saved_audio(&saved.audio, &song_snapshot.audio, &cur.audio);
                         let mut next_doc = Doc::new(saved.clone());
                         next_doc.set_meta(|s| *s = cur);
                         rt.doc = next_doc;
                     }
                     rt.sync_backing_for_choice();
                 } else {
-                    rt.doc.set_server_state(saved.rev, saved.audio.clone());
+                    let merged_audio =
+                        merge_saved_audio(&saved.audio, &song_snapshot.audio, &rt.doc.song.audio);
+                    rt.doc.set_server_files(saved.rev, &saved.audio);
+                    rt.doc.song.audio = merged_audio;
                     if rt.edit_gen == sent_gen {
                         rt.doc.mark_saved();
                     }
@@ -1068,6 +1073,11 @@ async fn save_song_now(
         Err(ApiError::Status(409, _)) => {
             saving.set(false);
             banner.set(Some(EditorBanner::Conflict));
+            false
+        }
+        Err(e) if is_pitch_shift_error(&e) => {
+            saving.set(false);
+            banner.set(Some(EditorBanner::PitchFailed(studio_error_message(&e))));
             false
         }
         Err(e) => {
@@ -1387,7 +1397,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
             kev.prevent_default();
 
             match action {
-                EdKey::Save => unreachable!(),
+                EdKey::Save => {}
                 EdKey::PlayPause => {
                     toggle_playback(&sh_key, ui);
                 }
@@ -1973,22 +1983,28 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
         let Some(kind) = confirm_delete_audio.get_untracked() else {
             return;
         };
-        if audio_busy.get_untracked() {
+        if audio_busy.get_untracked() || saving.get_untracked() {
             return;
         }
         let sh = shared_sv.with_value(Rc::clone);
-        let id = sh.borrow().doc.song.id.clone();
+        let (id, rev) = {
+            let rt = sh.borrow();
+            (rt.doc.song.id.clone(), rt.doc.song.rev)
+        };
         audio_busy.set(true);
         confirm_delete_audio.set(None);
         banner.set(None);
         spawn_local(async move {
-            match api::delete_audio(&id, kind).await {
+            match api::delete_audio(&id, kind, Some(rev)).await {
                 Ok(saved) => {
                     on_audio_deleted(&sh, ui, kind, saved);
                     banner.set(Some(EditorBanner::Ok(format!(
                         "Iringan {} dihapus.",
                         audio_kind_label(kind)
                     ))));
+                }
+                Err(ApiError::Status(409, _)) => {
+                    banner.set(Some(EditorBanner::Conflict));
                 }
                 Err(e) => {
                     banner.set(Some(EditorBanner::Err(studio_error_message(&e))));
@@ -2007,6 +2023,33 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                 let _ = save_song_now(sh, ui, saving, banner).await;
             });
         }
+    };
+
+    let on_save_without_pitch = move |_| {
+        blur_active();
+        if saving.get_untracked() {
+            return;
+        }
+        let sh = shared_sv.with_value(Rc::clone);
+        {
+            let mut rt = sh.borrow_mut();
+            let saved_semi = rt.saved_audio_semitones.clone();
+            rt.doc.set_meta(|s| {
+                for track in &mut s.audio {
+                    let prev = saved_semi
+                        .iter()
+                        .find(|(k, _)| *k == track.kind)
+                        .map_or(0, |(_, v)| *v);
+                    track.semitones = prev;
+                }
+            });
+            rt.edit_gen = rt.edit_gen.wrapping_add(1);
+            sync_ui(&rt, ui);
+        }
+        schedule_draw(&sh);
+        spawn_local(async move {
+            let _ = save_song_now(sh, ui, saving, banner).await;
+        });
     };
 
     let on_play_phone = {
@@ -2316,6 +2359,27 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                         </div>
                     </div>
                 }.into_any(),
+                EditorBanner::PitchFailed(msg) => view! {
+                    <div class="st-ed-banners">
+                        <div class="st-banner st-banner-err" role="alert">
+                            <span>{msg}</span>
+                            <div class="st-banner-acts">
+                                <button
+                                    type="button"
+                                    class="btn small"
+                                    prop:disabled=move || saving.get()
+                                    on:click=on_save_without_pitch
+                                >"Simpan tanpa menggeser iringan"</button>
+                                <button
+                                    type="button"
+                                    class="st-banner-close"
+                                    aria-label="Tutup pesan"
+                                    on:click=move |_| banner.set(None)
+                                >"×"</button>
+                            </div>
+                        </div>
+                    </div>
+                }.into_any(),
             })}
 
             <div class="st-ed-body">
@@ -2344,6 +2408,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                     banner=banner
                     confirm_delete_audio=confirm_delete_audio
                     audio_busy=audio_busy
+                    saving=saving
                 />
             </div>
 
@@ -2432,7 +2497,7 @@ fn EditorWorkspace(song: Song, empty_tab_initial: bool) -> impl IntoView {
                                 <button
                                     type="button"
                                     class="btn small st-btn-danger"
-                                    prop:disabled=move || audio_busy.get()
+                                    prop:disabled=move || audio_busy.get() || saving.get()
                                     on:click=on_confirm_delete_audio
                                 >"Hapus"</button>
                             </div>

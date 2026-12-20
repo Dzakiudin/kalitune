@@ -2,14 +2,17 @@
 
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use kalitune_core::AudioKind;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PitchError {
@@ -54,13 +57,18 @@ pub fn ffmpeg_cmd(bin: &Path) -> Command {
     Command::new(bin)
 }
 
-/// Geser nada `src` ke `dst` memakai `ffmpeg` di PATH.
-pub fn render(src: &Path, dst: &Path, semitones: i8) -> Result<(), PitchError> {
-    render_with(Path::new("ffmpeg"), src, dst, semitones)
+/// Geser nada `src` ke `dst` memakai binary `ffmpeg` tertentu (batas waktu 10 menit).
+pub fn render_with(ffmpeg: &Path, src: &Path, dst: &Path, semitones: i8) -> Result<(), PitchError> {
+    render_with_timeout(ffmpeg, src, dst, semitones, FFMPEG_TIMEOUT)
 }
 
-/// Geser nada `src` ke `dst` memakai binary `ffmpeg` tertentu.
-pub fn render_with(ffmpeg: &Path, src: &Path, dst: &Path, semitones: i8) -> Result<(), PitchError> {
+fn render_with_timeout(
+    ffmpeg: &Path,
+    src: &Path,
+    dst: &Path,
+    semitones: i8,
+    timeout: Duration,
+) -> Result<(), PitchError> {
     if !(-12..=12).contains(&semitones) {
         return Err(PitchError::Failed("semitones harus -12..12".into()));
     }
@@ -73,15 +81,17 @@ pub fn render_with(ffmpeg: &Path, src: &Path, dst: &Path, semitones: i8) -> Resu
         .unwrap_or("shift.wav");
     let tmp = dst.with_file_name(format!("{base_name}.{}.{seq}.tmp", std::process::id()));
 
-    let output = ffmpeg_cmd(ffmpeg)
+    let mut child = match ffmpeg_cmd(ffmpeg)
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(src)
         .args(["-af", &filter, "-f", "wav"])
         .arg(&tmp)
-        .output();
-
-    let output = match output {
-        Ok(o) => o,
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let _ = fs::remove_file(&tmp);
             return Err(PitchError::NoFfmpeg);
@@ -92,13 +102,51 @@ pub fn render_with(ffmpeg: &Path, src: &Path, dst: &Path, semitones: i8) -> Resu
         }
     };
 
-    if !output.status.success() {
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    let _ = fs::remove_file(&tmp);
+                    return Err(PitchError::Failed("ffmpeg terlalu lama".into()));
+                }
+                std::thread::sleep(POLL_INTERVAL.min(deadline - now));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                let _ = fs::remove_file(&tmp);
+                return Err(PitchError::Failed(e.to_string()));
+            }
+        }
+    };
+
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
         let _ = fs::remove_file(&tmp);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(PitchError::Failed(short_stderr(
-            &stderr,
-            output.status.code(),
-        )));
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        return Err(PitchError::Failed(short_stderr(&stderr, status.code())));
     }
 
     if let Err(e) = fs::rename(&tmp, dst) {
@@ -171,5 +219,35 @@ mod tests {
             AudioKind::Original,
             "original.shift-1.wav.tmp"
         ));
+    }
+
+    #[test]
+    fn render_times_out_and_kills_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("in.wav");
+        let dst = dir.path().join("out.wav");
+        fs::write(&src, b"dummy").unwrap();
+
+        #[cfg(windows)]
+        let fake_ffmpeg = {
+            let p = dir.path().join("slow-ffmpeg.cmd");
+            fs::write(&p, "@echo off\r\n:loop\r\ngoto loop\r\n").unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let fake_ffmpeg = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.path().join("slow-ffmpeg.sh");
+            fs::write(&p, "#!/bin/sh\nsleep 10\n").unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let err = render_with_timeout(&fake_ffmpeg, &src, &dst, 1, Duration::from_millis(150))
+            .unwrap_err();
+        assert_eq!(err, PitchError::Failed("ffmpeg terlalu lama".into()));
+        assert!(!dst.exists());
     }
 }

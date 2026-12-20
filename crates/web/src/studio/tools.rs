@@ -157,6 +157,7 @@ mod ui {
     };
     use crate::{
         api,
+        errors::ApiError,
         studio::{
             audio_kind_label,
             editor::{
@@ -361,6 +362,7 @@ mod ui {
         banner: RwSignal<Option<EditorBanner>>,
         confirm_delete_audio: RwSignal<Option<AudioKind>>,
         audio_busy: RwSignal<bool>,
+        saving: RwSignal<bool>,
     ) -> impl IntoView {
         // State lokal input tempo & ketuk tempo
         let bpm_input = RwSignal::new(format_bpm(ui.bpm.get_untracked()));
@@ -580,6 +582,9 @@ mod ui {
             let sh = Rc::clone(&shared);
             move |delta: i32| {
                 blur_active();
+                if saving.get_untracked() {
+                    return;
+                }
                 if let Some(cur) = track_semitones()
                     && ((delta < 0 && cur <= -12) || (delta > 0 && cur >= 12))
                 {
@@ -760,7 +765,7 @@ mod ui {
                 let Some(file) = file else {
                     return;
                 };
-                if audio_busy.get_untracked() {
+                if audio_busy.get_untracked() || saving.get_untracked() {
                     return;
                 }
                 if let Err(msg) =
@@ -769,12 +774,15 @@ mod ui {
                     banner.set(Some(EditorBanner::Err(msg.to_string())));
                     return;
                 }
-                let song_id = sh.borrow().doc.song.id.clone();
+                let (song_id, rev) = {
+                    let rt = sh.borrow();
+                    (rt.doc.song.id.clone(), rt.doc.song.rev)
+                };
                 let sh_async = Rc::clone(&sh);
                 audio_busy.set(true);
                 banner.set(None);
                 spawn_local(async move {
-                    match api::upload_audio(&song_id, kind, file).await {
+                    match api::upload_audio(&song_id, kind, file, Some(rev)).await {
                         Ok(saved) => {
                             let needs_shift = on_audio_replaced(&sh_async, ui, kind, saved);
                             let msg = if needs_shift {
@@ -784,6 +792,9 @@ mod ui {
                                 format!("Iringan {} diperbarui.", audio_kind_label(kind))
                             };
                             banner.set(Some(EditorBanner::Ok(msg)));
+                        }
+                        Err(ApiError::Status(409, _)) => {
+                            banner.set(Some(EditorBanner::Conflict));
                         }
                         Err(e) => {
                             banner.set(Some(EditorBanner::Err(studio_error_message(&e))));
@@ -914,7 +925,7 @@ mod ui {
                             type="button"
                             class="btn small"
                             aria-label="Turunkan 1 semitone"
-                            prop:disabled=at_min_transpose
+                            prop:disabled=move || saving.get() || at_min_transpose()
                             on:click={
                                 let f = do_transpose.clone();
                                 move |_| f(-1)
@@ -929,7 +940,7 @@ mod ui {
                             type="button"
                             class="btn small"
                             aria-label="Naikkan 1 semitone"
-                            prop:disabled=at_max_transpose
+                            prop:disabled=move || saving.get() || at_max_transpose()
                             on:click=move |_| do_transpose(1)
                         >"+1"</button>
                     </div>
@@ -1111,7 +1122,10 @@ mod ui {
                                         }}
                                     </div>
                                     <div class="st-track-acts">
-                                        <label class="btn small st-track-upload">
+                                        <label
+                                            class="btn small st-track-upload"
+                                            class:disabled=move || audio_busy.get() || saving.get()
+                                        >
                                             {move || {
                                                 let has = ui.audio_tracks.get().iter().any(|t| t.kind == kind);
                                                 if has { "Ganti file" } else { "Pasang file" }
@@ -1120,7 +1134,7 @@ mod ui {
                                                 type="file"
                                                 class="st-file-input"
                                                 accept=".mp3,.m4a,.ogg,.wav,audio/mpeg,audio/mp4,audio/ogg,audio/wav"
-                                                prop:disabled=move || audio_busy.get()
+                                                prop:disabled=move || audio_busy.get() || saving.get()
                                                 on:change=move |ev| upload_fn(kind, ev)
                                             />
                                         </label>
@@ -1130,7 +1144,7 @@ mod ui {
                                                 <button
                                                     type="button"
                                                     class="btn small st-btn-danger"
-                                                    prop:disabled=move || audio_busy.get()
+                                                    prop:disabled=move || audio_busy.get() || saving.get()
                                                     on:click=move |_| {
                                                         blur_active();
                                                         confirm_delete_audio.set(Some(kind));

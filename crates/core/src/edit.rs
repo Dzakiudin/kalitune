@@ -67,20 +67,6 @@ impl Doc {
         !self.redo.is_empty()
     }
 
-    /// Perbarui state milik server (`rev` dan `audio`) pada lagu aktif dan semua snapshot undo/redo.
-    pub fn set_server_state(&mut self, rev: u64, audio: Vec<AudioTrack>) {
-        self.song.rev = rev;
-        self.song.audio = audio.clone();
-        for snap in &mut self.undo {
-            snap.song.rev = rev;
-            snap.song.audio = audio.clone();
-        }
-        for snap in &mut self.redo {
-            snap.song.rev = rev;
-            snap.song.audio = audio.clone();
-        }
-    }
-
     /// Perbarui `rev` serta daftar jenis & nama file audio dari server pada lagu aktif dan
     /// semua snapshot undo/redo, sambil mempertahankan `semitones` masing-masing snapshot
     /// untuk jenis trek yang sudah dimilikinya. Snapshot yang belum memiliki suatu jenis trek
@@ -721,7 +707,7 @@ mod tests {
     fn undo_keeps_rev() {
         let mut doc = Doc::new(empty_song());
         doc.add_note(0.0, 60, 1.0);
-        doc.set_server_state(5, vec![]);
+        doc.set_server_files(5, &[]);
         assert_eq!(doc.song.rev, 5);
 
         assert!(doc.undo());
@@ -736,45 +722,66 @@ mod tests {
     }
 
     #[test]
-    fn set_server_state_patches_snapshots() {
+    fn transpose_roundtrip_save_then_undo_keeps_audio_semitones_aligned() {
         let mut song = empty_song();
-        song.notes = vec![note(0.0, 1.0, 60)];
+        // E4 (64) dan B4 (71) bergeser tepat +1 semitone ke F4 (65) dan C5 (72) pada bilah 17 C mayor.
+        song.notes = vec![note(0.0, 1.0, 64), note(1.0, 1.0, 71)];
         song.audio.push(AudioTrack {
             kind: AudioKind::Backing,
-            file: "backing.mp3".into(),
+            file: "backing.wav".into(),
             semitones: 0,
         });
         let mut doc = Doc::new(song);
 
-        doc.apply_transpose(3);
-        assert_eq!(doc.song.audio[0].semitones, 3);
-        doc.apply_transpose(2);
-        assert_eq!(doc.song.audio[0].semitones, 5);
-        assert!(doc.undo());
-        assert_eq!(doc.song.audio[0].semitones, 3);
+        // +1 lalu -1 -> kembali ke shift 0, snapshot tengah tetap +1.
+        doc.apply_transpose(1);
+        assert_eq!(doc.song.notes[0].pitch, 65);
+        assert_eq!(doc.song.notes[1].pitch, 72);
+        assert_eq!(doc.song.audio[0].semitones, 1);
 
-        // Server mengembalikan audio dengan semitones = 0 (mis. ffmpeg gagal).
-        doc.set_server_state(
-            2,
-            vec![AudioTrack {
+        doc.apply_transpose(-1);
+        assert_eq!(doc.song.notes[0].pitch, 64);
+        assert_eq!(doc.song.notes[1].pitch, 71);
+        assert_eq!(doc.song.audio[0].semitones, 0);
+
+        // Simpan saat nada iringan tidak berubah: perbarui rev & file server tanpa menimpa snapshot.
+        doc.set_server_files(
+            1,
+            &[AudioTrack {
                 kind: AudioKind::Backing,
-                file: "backing.mp3".into(),
+                file: "backing.wav".into(),
                 semitones: 0,
             }],
         );
-        assert_eq!(doc.song.rev, 2);
+        doc.mark_saved();
+        assert!(!doc.dirty());
+        assert_eq!(doc.song.rev, 1);
+        assert_eq!(doc.song.notes[0].pitch, 64);
         assert_eq!(doc.song.audio[0].semitones, 0);
 
+        // Urungkan ke snapshot +1: not dan semitones audio sama-sama +1.
         assert!(doc.undo());
-        assert_eq!(doc.song.rev, 2);
+        assert!(doc.dirty());
+        assert_eq!(doc.song.rev, 1);
+        assert_eq!(doc.song.notes[0].pitch, 65);
+        assert_eq!(doc.song.notes[1].pitch, 72);
+        assert_eq!(doc.song.audio[0].semitones, 1);
+
+        // Urungkan lagi ke awal: not dan semitones audio sama-sama 0.
+        assert!(doc.undo());
+        assert_eq!(doc.song.rev, 1);
+        assert_eq!(doc.song.notes[0].pitch, 64);
+        assert_eq!(doc.song.notes[1].pitch, 71);
         assert_eq!(doc.song.audio[0].semitones, 0);
 
+        // Ulangi ke +1 lalu ke 0: semitones tetap sejajar dengan pergeseran not.
         assert!(doc.redo());
-        assert_eq!(doc.song.rev, 2);
-        assert_eq!(doc.song.audio[0].semitones, 0);
+        assert_eq!(doc.song.notes[0].pitch, 65);
+        assert_eq!(doc.song.audio[0].semitones, 1);
 
         assert!(doc.redo());
-        assert_eq!(doc.song.rev, 2);
+        assert!(!doc.dirty());
+        assert_eq!(doc.song.notes[0].pitch, 64);
         assert_eq!(doc.song.audio[0].semitones, 0);
     }
 

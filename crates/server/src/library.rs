@@ -484,6 +484,7 @@ impl Library {
         kind: AudioKind,
         ext: &str,
         bytes: &[u8],
+        expected_rev: Option<u64>,
     ) -> Result<Song, LibError> {
         if !AUDIO_EXTS.contains(&ext) {
             return Err(LibError::Invalid("ekstensi audio tidak didukung".into()));
@@ -491,6 +492,9 @@ impl Library {
         let dir = self.dir(id)?;
         let _guard = self.lock();
         let mut song = self.get(id)?;
+        if expected_rev.is_some_and(|r| song.rev != r) {
+            return Err(LibError::Conflict);
+        }
         let old_files: Vec<String> = song
             .audio
             .iter()
@@ -516,10 +520,18 @@ impl Library {
         Ok(song)
     }
 
-    pub fn delete_audio(&self, id: &str, kind: AudioKind) -> Result<Song, LibError> {
+    pub fn delete_audio(
+        &self,
+        id: &str,
+        kind: AudioKind,
+        expected_rev: Option<u64>,
+    ) -> Result<Song, LibError> {
         let dir = self.dir(id)?;
         let _guard = self.lock();
         let mut song = self.get(id)?;
+        if expected_rev.is_some_and(|r| song.rev != r) {
+            return Err(LibError::Conflict);
+        }
         let old_files: Vec<String> = song
             .audio
             .iter()

@@ -209,12 +209,12 @@ async fn audio_replace_removes_old_file() {
     let root = dir.path().join("library");
     let lib = Library::open(root.clone()).unwrap();
     let first = lib
-        .save_audio("twinkle", AudioKind::Backing, "mp3", b"abc")
+        .save_audio("twinkle", AudioKind::Backing, "mp3", b"abc", None)
         .unwrap();
     let first_file = first.audio[0].file.clone();
     assert!(root.join("twinkle").join(&first_file).is_file());
     let second = lib
-        .save_audio("twinkle", AudioKind::Backing, "wav", b"def")
+        .save_audio("twinkle", AudioKind::Backing, "wav", b"def", None)
         .unwrap();
     let second_file = second.audio[0].file.clone();
     assert!(!root.join("twinkle").join(&first_file).exists());
@@ -1018,4 +1018,103 @@ async fn events_and_play_enforced_by_host_guard() {
         .unwrap();
     let (st, _) = send(&app, req).await;
     assert_eq!(st, StatusCode::MISDIRECTED_REQUEST);
+}
+
+#[tokio::test]
+async fn audio_upload_and_delete_rev_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    let lib = Arc::new(Library::open(root.clone()).unwrap());
+    let app = kalitune_server::app(lib);
+
+    // Ambil lagu awal (rev 0), lalu ubah lewat PUT agar rev menjadi 1.
+    let (st, body) = send(&app, get("/api/songs/twinkle")).await;
+    assert_eq!(st, StatusCode::OK);
+    let mut song: Song = serde_json::from_slice(&body).unwrap();
+    assert_eq!(song.rev, 0);
+
+    song.title = "Diubah Tab A".into();
+    let (st, body) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/songs/twinkle",
+            &serde_json::to_value(&song).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let after_put: Song = serde_json::from_slice(&body).unwrap();
+    assert_eq!(after_put.rev, 1);
+
+    // Unggah audio dengan rev basi (0) -> 409 dan tidak ada file audio tertulis.
+    let (st, body) = send(
+        &app,
+        upload("/api/songs/twinkle/audio/backing?rev=0", "audio/wav", 64),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        v["error"],
+        "Lagu sudah diubah di tempat lain. Muat ulang dulu."
+    );
+    let (_, body) = send(&app, get("/api/songs/twinkle")).await;
+    let check: Song = serde_json::from_slice(&body).unwrap();
+    assert_eq!(check.rev, 1);
+    assert_eq!(check.title, "Diubah Tab A");
+    assert!(check.audio.is_empty());
+    let files: Vec<String> = std::fs::read_dir(root.join("twinkle"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(files, vec!["song.json"]);
+
+    // Unggah audio dengan rev benar (1) -> OK, rev naik ke 2.
+    let (st, body) = send(
+        &app,
+        upload("/api/songs/twinkle/audio/backing?rev=1", "audio/wav", 64),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let uploaded: Song = serde_json::from_slice(&body).unwrap();
+    assert_eq!(uploaded.rev, 2);
+    assert_eq!(uploaded.audio.len(), 1);
+    let uploaded_file = uploaded.audio[0].file.clone();
+    assert!(root.join("twinkle").join(&uploaded_file).is_file());
+
+    // Hapus audio dengan rev basi (1) -> 409, audio tetap ada di disk dan song.json.
+    let (st, body) = send(
+        &app,
+        Request::delete("/api/songs/twinkle/audio/backing?rev=1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        v["error"],
+        "Lagu sudah diubah di tempat lain. Muat ulang dulu."
+    );
+    assert!(root.join("twinkle").join(&uploaded_file).is_file());
+    let (_, body) = send(&app, get("/api/songs/twinkle")).await;
+    let still_there: Song = serde_json::from_slice(&body).unwrap();
+    assert_eq!(still_there.rev, 2);
+    assert_eq!(still_there.audio.len(), 1);
+
+    // Hapus audio dengan rev benar (2) -> OK, rev naik ke 3 dan file terhapus.
+    let (st, body) = send(
+        &app,
+        Request::delete("/api/songs/twinkle/audio/backing?rev=2")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let deleted: Song = serde_json::from_slice(&body).unwrap();
+    assert_eq!(deleted.rev, 3);
+    assert!(deleted.audio.is_empty());
+    assert!(!root.join("twinkle").join(&uploaded_file).exists());
 }
